@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en" data-palette="teal" data-resolved-mode="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>QuestOS 2027</title>
+  <meta name="description" content="Offline-first personal operating system for 90-day Quarterly Quests, 100-Hour Weekly Blueprint, and Tough-Love AI Coach." />
+  <meta name="theme-color" content="#0F766E" id="meta-theme-color" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="QuestOS" />
+  <link rel="apple-touch-icon" sizes="180x180" href="icons/icon-180.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+  <link rel="manifest" href="manifest.webmanifest" />
+
+  <!-- Inline parse-time setup: standalone detection, zero-flash theme restore, early SW registration -->
+  <script>
+    (function () {
+      var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+      if (standalone) document.documentElement.classList.add('is-standalone');
+
+      try {
+        var prefs = JSON.parse(localStorage.getItem('questos_theme_v1') || '{}');
+        var palette = prefs.palette || 'teal';
+        var mode = prefs.mode || 'auto';
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var resolved = mode === 'auto' ? (prefersDark ? 'dark' : 'light') : mode;
+        document.documentElement.setAttribute('data-palette', palette);
+        document.documentElement.setAttribute('data-mode', mode);
+        document.documentElement.setAttribute('data-resolved-mode', resolved);
+      } catch (e) {}
+
+      if ('serviceWorker' in navigator) {
+        window.__swPrevScriptURL = navigator.serviceWorker.controller ? navigator.serviceWorker.controller.scriptURL : null;
+        window.__swRegPromise = navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(function () { return null; });
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-title">QuestOS</span>
+        <span id="header-date" class="brand-date"></span>
+      </div>
+      <div class="topbar-actions">
+        <button id="open-capture-btn" type="button" class="btn btn-sm" aria-label="Quick 5-Second Capture">
+          <span id="ico-plus-top" aria-hidden="true"></span>
+          <span>Capture</span>
+        </button>
+        <button id="open-settings-btn" type="button" class="btn btn-sm" aria-label="Sync, AI and Theme Settings">
+          <span id="sync-dot" class="dot" style="background: var(--muted);"></span>
+          <span id="sync-label">Local</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Cache-First Background Update Banner (only shown when SW detects actual update) -->
+    <div id="update-banner" class="update-banner" hidden role="status" aria-live="polite">
+      <span>New version ready in cache</span>
+      <button id="update-refresh-btn" type="button" class="btn btn-sm btn-primary">Refresh</button>
+    </div>
+
+    <!-- Mobile Non-Standalone Install Hint (hidden in standalone mode by inline head script) -->
+    <div id="install-banner" class="install-banner" hidden>
+      <span id="install-hint-text">Install QuestOS to Home Screen for instant offline launch.</span>
+      <div class="row-gap">
+        <button id="install-action-btn" type="button" class="btn btn-sm btn-primary" hidden>Install</button>
+        <button id="install-dismiss-btn" type="button" class="btn btn-sm" aria-label="Dismiss install hint">Dismiss</button>
+      </div>
+    </div>
+
+    <!-- Single Internal Scroll Pane -->
+    <main id="app-main" class="app-main" tabindex="-1"></main>
+
+    <!-- 5-Tab Bottom Navigation -->
+    <nav class="bottom-nav" aria-label="Primary QuestOS Navigation">
+      <button type="button" class="nav-btn" data-tab="today" aria-current="page">
+        <span class="nav-ico" data-ico="sun" aria-hidden="true"></span>
+        <span>Today</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="focus">
+        <span class="nav-ico" data-ico="timer" aria-hidden="true"></span>
+        <span>Focus</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="plan">
+        <span class="nav-ico" data-ico="target" aria-hidden="true"></span>
+        <span>Plan</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="review">
+        <span class="nav-ico" data-ico="chart" aria-hidden="true"></span>
+        <span>Review</span>
+      </button>
+      <button type="button" class="nav-btn" data-tab="coach">
+        <span class="nav-ico" data-ico="coach" aria-hidden="true"></span>
+        <span>Coach</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- DIALOG 1: 5-Second Quick Capture -->
+  <dialog id="capture-dialog" closedby="any" aria-labelledby="capture-dlg-title">
+    <div class="dlg-head">
+      <div>
+        <h1 id="capture-dlg-title" class="text-sm">Quick Capture</h1>
+        <p class="text-xs muted">Park the open loop in 5 seconds and return to focus.</p>
+      </div>
+      <button type="button" class="btn btn-sm" data-close-dlg="capture-dialog" aria-label="Close quick capture">Close</button>
+    </div>
+    <form id="capture-form" class="dlg-body">
+      <label class="field-label">Note or title
+        <input id="capture-input" class="input" type="text" required autofocus placeholder="e.g. Series Ep 4, or XFN AI pitch..." />
+      </label>
+      <div class="field-label">Bucket
+        <div class="grid-2" id="capture-buckets">
+          <button type="button" class="btn btn-sm" data-cap-bucket="watchlist">Watchlist (9:15 PM)</button>
+          <button type="button" class="btn btn-sm" data-cap-bucket="wmq">Workspace WMQ</button>
+          <button type="button" class="btn btn-sm" data-cap-bucket="youtube">YouTube SQ</button>
+          <button type="button" class="btn btn-sm" data-cap-bucket="admin">Life Admin</button>
+        </div>
+      </div>
+      <div class="row-between">
+        <button type="button" class="btn" data-close-dlg="capture-dialog">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Note</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- DIALOG 2: Direct In-App Quest Editor -->
+  <dialog id="quest-dialog" closedby="any" aria-labelledby="quest-dlg-title">
+    <div class="dlg-head">
+      <h1 id="quest-dlg-title" class="text-sm">Edit Quest</h1>
+      <button type="button" class="btn btn-sm" data-close-dlg="quest-dialog" aria-label="Close quest editor">Close</button>
+    </div>
+    <form id="quest-form" class="dlg-body">
+      <input id="q-id" type="hidden" />
+      <label class="field-label">Title
+        <input id="q-title" class="input" type="text" required />
+      </label>
+      <div class="grid-2">
+        <label class="field-label">Tier
+          <input id="q-tier" class="input" type="text" placeholder="Main Quest" />
+        </label>
+        <label class="field-label">Status
+          <select id="q-status" class="select">
+            <option value="green">On Track</option>
+            <option value="yellow">Plan Active</option>
+            <option value="red">Needs Fix</option>
+          </select>
+        </label>
+      </div>
+      <label class="field-label">90-Day Verifiable Target
+        <textarea id="q-target" class="textarea" rows="2"></textarea>
+      </label>
+      <label class="field-label">Phase (optional — e.g. Phase 1 / Phase 2)
+        <input id="q-phase" class="input" type="text" placeholder="Leave blank if not phased" />
+      </label>
+      <label class="field-label">Intrinsic Why
+        <input id="q-why" class="input" type="text" />
+      </label>
+      <label class="field-label">Anti-Goal (what you refuse to sacrifice)
+        <input id="q-antigoal" class="input" type="text" />
+      </label>
+      <label class="field-label">3–5 Chess Moves (one per line)
+        <textarea id="q-moves" class="textarea" rows="3"></textarea>
+      </label>
+      <label class="field-label">WOOP Roadblock
+        <input id="q-obstacle" class="input" type="text" />
+      </label>
+      <label class="field-label">WOOP If–Then Plan
+        <input id="q-plan" class="input" type="text" />
+      </label>
+      <div class="row-between">
+        <button id="q-delete-btn" type="button" class="btn btn-err">Delete</button>
+        <div class="row-gap">
+          <button type="button" class="btn" data-close-dlg="quest-dialog">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Quest</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- DIALOG 3: Start New Quarter (Archive Current Quarter) -->
+  <dialog id="quarter-dialog" closedby="any" aria-labelledby="quarter-dlg-title">
+    <div class="dlg-head">
+      <div>
+        <h1 id="quarter-dlg-title" class="text-sm">Start New Quarter</h1>
+        <p class="text-xs muted">Archives current quests &amp; resets the 90-day countdown.</p>
+      </div>
+      <button type="button" class="btn btn-sm" data-close-dlg="quarter-dialog" aria-label="Close quarter dialog">Close</button>
+    </div>
+    <form id="quarter-form" class="dlg-body">
+      <label class="field-label">New Quarter Label
+        <input id="nq-label" class="input" type="text" required placeholder="2027-Q2" />
+      </label>
+      <div class="grid-2">
+        <label class="field-label">Start Date
+          <input id="nq-start" class="input" type="date" required />
+        </label>
+        <label class="field-label">New Target Weight (kg)
+          <input id="nq-weight" class="input" type="number" step="0.1" required />
+        </label>
+      </div>
+      <div class="row-between">
+        <button type="button" class="btn" data-close-dlg="quarter-dialog">Cancel</button>
+        <button type="submit" class="btn btn-primary">Archive &amp; Start</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- DIALOG 4: Settings (Theme & Guardrails | AI Coach BYOK | GitHub Sync & Export) -->
+  <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-dlg-title">
+    <div class="dlg-head">
+      <div>
+        <h1 id="settings-dlg-title" class="text-sm">Settings</h1>
+        <p class="text-xs muted">Keys stay strictly in this device's localStorage.</p>
+      </div>
+      <button type="button" class="btn btn-sm" data-close-dlg="settings-dialog" aria-label="Close settings">Close</button>
+    </div>
+    <div class="dlg-body">
+      <div class="grid-3" role="group" aria-label="Settings section">
+        <button type="button" class="btn btn-sm" data-set-tab="general">Theme</button>
+        <button type="button" class="btn btn-sm" data-set-tab="ai">AI Coach</button>
+        <button type="button" class="btn btn-sm" data-set-tab="sync">GitHub</button>
+      </div>
+
+      <!-- Pane 1: Theme + Core Guardrails -->
+      <div id="set-pane-general" class="pane-stack">
+        <div class="field-label">Color Palette
+          <div class="chip-row" id="palette-picker"></div>
+        </div>
+        <div class="field-label">Brightness Mode
+          <div class="grid-3" id="mode-picker">
+            <button type="button" class="btn btn-sm" data-mode-pick="light">Daylight</button>
+            <button type="button" class="btn btn-sm" data-mode-pick="dark">Night</button>
+            <button type="button" class="btn btn-sm" data-mode-pick="auto">Auto</button>
+          </div>
+        </div>
+        <form id="guardrails-form" class="divider-top" style="display:flex;flex-direction:column;gap:10px;">
+          <div class="text-xs" style="font-weight:700;">Core Guardrails</div>
+          <div class="grid-2">
+            <label class="field-label">Bedtime Cutoff
+              <input id="gr-bedtime" class="input" type="time" />
+            </label>
+            <label class="field-label">Sleep Target (%)
+              <input id="gr-sleep-pct" class="input" type="number" min="50" max="100" />
+            </label>
+            <label class="field-label">Target Weight (kg)
+              <input id="gr-target-wt" class="input" type="number" step="0.1" />
+            </label>
+            <label class="field-label">YouTube Cap (hrs)
+              <input id="gr-yt-hrs" class="input" type="number" step="0.5" min="0.5" max="40" />
+            </label>
+          </div>
+          <button type="submit" class="btn btn-primary btn-full">Save Guardrails</button>
+        </form>
+      </div>
+
+      <!-- Pane 2: AI Coach (OpenAI-Compatible BYOK) -->
+      <form id="ai-settings-form" hidden class="pane-stack">
+        <div class="field-label">1-Tap Provider Preset
+          <div class="grid-2" id="ai-preset-picker">
+            <button type="button" class="btn btn-sm" data-ai-preset="openrouter">OpenRouter</button>
+            <button type="button" class="btn btn-sm" data-ai-preset="gemini">Google Gemini</button>
+            <button type="button" class="btn btn-sm" data-ai-preset="groq">Groq</button>
+            <button type="button" class="btn btn-sm" data-ai-preset="custom">Custom</button>
+          </div>
+        </div>
+        <label class="field-label">Base URL
+          <input id="ai-url" class="input" type="url" required />
+        </label>
+        <label class="field-label">Model ID (supports :free or ZDR models)
+          <input id="ai-model" class="input" type="text" required />
+        </label>
+        <label class="field-label">API Key (stored on device only)
+          <input id="ai-key" class="input" type="password" placeholder="sk-or-v1-... or AIza..." autocomplete="off" />
+        </label>
+        <button type="submit" class="btn btn-primary btn-full">Save AI Settings</button>
+      </form>
+
+      <!-- Pane 3: Private GitHub JSON Sync & Export -->
+      <div id="set-pane-sync" hidden class="pane-stack">
+        <form id="gh-settings-form" style="display:flex;flex-direction:column;gap:10px;">
+          <div class="grid-2">
+            <label class="field-label">GitHub Owner
+              <input id="gh-owner" class="input" type="text" placeholder="your-github-username" required />
+            </label>
+            <label class="field-label">Private Data Repo
+              <input id="gh-repo" class="input" type="text" placeholder="questos-2027-data" required />
+            </label>
+          </div>
+          <label class="field-label">Fine-Grained PAT (Contents R/W on data repo only)
+            <input id="gh-token" class="input" type="password" placeholder="github_pat_..." autocomplete="off" />
+          </label>
+          <div class="grid-2">
+            <button type="submit" class="btn btn-primary">Connect &amp; Pull</button>
+            <button id="gh-push-now-btn" type="button" class="btn">Sync Now</button>
+          </div>
+        </form>
+        <div class="divider-top grid-2">
+          <button id="export-csv-btn" type="button" class="btn btn-sm">Export CSV</button>
+          <button id="export-json-btn" type="button" class="btn btn-sm">Export JSON</button>
+        </div>
+        <label class="btn btn-sm btn-full" style="cursor:pointer;">
+          <span>Import JSON Backup</span>
+          <input id="import-json-input" type="file" accept="application/json,.json" hidden />
+        </label>
+      </div>
+
+      <p id="settings-toast" class="toast" role="status" aria-live="polite"></p>
+    </div>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

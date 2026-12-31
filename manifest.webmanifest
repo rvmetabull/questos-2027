@@ -1,0 +1,31 @@
+{
+  "id": "./",
+  "name": "QuestOS 2027",
+  "short_name": "QuestOS",
+  "description": "Offline-first personal operating system for 90-day Quarterly Quests, 100-Hour Weekly Blueprint, and Tough-Love AI Coach.",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#F6F4EF",
+  "theme_color": "#0F766E",
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
