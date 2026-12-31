@@ -71,12 +71,24 @@ export function mergeData(local, remote) {
   const base = structuredClone(localNewer ? local : remote);
   const other = localNewer ? remote : local;
 
-  // Merge dailyLogs by date (latest updatedAt per day wins)
+  // Merge dailyLogs by date (latest updatedAt wins, while preserving Health Connect telemetry from whichever side synced more recently)
+  const HEALTH_KEYS = ['sleepBedtime', 'sleepWakeTime', 'sleepHours', 'steps', 'restingHr', 'workoutMins', 'workoutTypes', 'healthSyncedAt'];
   const mergedLogs = { ...(other.dailyLogs || {}), ...(base.dailyLogs || {}) };
   for (const date of Object.keys(other.dailyLogs || {})) {
     const a = base.dailyLogs?.[date];
     const b = other.dailyLogs[date];
-    if (!a || (b.updatedAt || '') > (a.updatedAt || '')) mergedLogs[date] = structuredClone(b);
+    if (!a) {
+      mergedLogs[date] = structuredClone(b);
+    } else {
+      const winner = structuredClone((b.updatedAt || '') > (a.updatedAt || '') ? b : a);
+      const loser = (b.updatedAt || '') > (a.updatedAt || '') ? a : b;
+      if ((loser.healthSyncedAt || '') > (winner.healthSyncedAt || '')) {
+        for (const hk of HEALTH_KEYS) {
+          if (loser[hk] !== undefined && loser[hk] !== null) winner[hk] = loser[hk];
+        }
+      }
+      mergedLogs[date] = winner;
+    }
   }
   base.dailyLogs = mergedLogs;
 
@@ -144,18 +156,21 @@ function csvCell(v) {
 
 export function buildDailyLogsCSV(data) {
   const cols = [
-    'Date', 'Adventure', 'Bed<=Cutoff', 'AudioChores', 'Sunlight', 'Meditation',
-    'Workout', 'DeepThinking', 'SonTime', 'Guitar15m', 'WeightKg', 'YouTubeMins', 'SleepTrigger'
+    'Date', 'Adventure', 'Bed<=Cutoff', 'SleepBedtime', 'SleepWake', 'SleepHours',
+    'AudioChores', 'Sunlight', 'Meditation', 'Workout', 'WorkoutMins',
+    'DeepThinking', 'SonTime', 'Guitar15m', 'WeightKg', 'Steps', 'RestingHR',
+    'YouTubeMins', 'SleepTrigger'
   ];
   const rows = [cols.join(',')];
   const dates = Object.keys(data.dailyLogs || {}).sort();
   for (const d of dates) {
     const l = data.dailyLogs[d];
     rows.push([
-      d, l.adventure, l.bedOnTime ? 'Yes' : 'No', l.audioChores ? 'Yes' : 'No',
-      l.sunlight ? 'Yes' : 'No', l.meditation ? 'Yes' : 'No', l.workout || 'None',
-      l.deepThink ? 'Yes' : 'No', l.sonTime ? 'Yes' : 'No', l.guitar ? 'Yes' : 'No',
-      l.weightKg ?? '', l.ytMins ?? 0, l.sleepExcuse || ''
+      d, l.adventure, l.bedOnTime ? 'Yes' : 'No', l.sleepBedtime || '', l.sleepWakeTime || '', l.sleepHours ?? '',
+      l.audioChores ? 'Yes' : 'No', l.sunlight ? 'Yes' : 'No', l.meditation ? 'Yes' : 'No',
+      l.workout || 'None', l.workoutMins ?? '', l.deepThink ? 'Yes' : 'No', l.sonTime ? 'Yes' : 'No',
+      l.guitar ? 'Yes' : 'No', l.weightKg ?? '', l.steps ?? '', l.restingHr ?? '',
+      l.ytMins ?? 0, l.sleepExcuse || ''
     ].map(csvCell).join(','));
   }
   return rows.join('\n') + '\n';

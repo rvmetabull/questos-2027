@@ -289,6 +289,11 @@ function renderToday() {
           <span>${esc(cutoff)} First Domino</span>
         </h2>
         <p class="text-xs muted" style="margin-top:3px;">Audio-only chores at 10 PM · park phone away from bed.</p>
+        ${(log.sleepBedtime || log.sleepHours) ? `
+          <p class="text-xs tabular" style="margin-top:4px;color:var(--accent-fg);font-weight:600;">
+            Health Connect: ${log.sleepBedtime ? esc(log.sleepBedtime) : '—'}${log.sleepWakeTime ? ' → ' + esc(log.sleepWakeTime) : ''}${log.sleepHours ? ' · ' + Number(log.sleepHours).toFixed(1) + 'h sleep' : ''}
+          </p>
+        ` : ''}
       </div>
 
       ${nextWatch ? `
@@ -339,10 +344,22 @@ function renderToday() {
           </button>
         `).join('')}
         <button type="button" class="btn habit-btn ${log.workout && log.workout !== 'None' ? 'btn-soft' : ''}" data-act="cycle-workout">
-          <span>Workout: ${esc(log.workout || 'None')}</span>
+          <span>Workout: ${esc(log.workout || 'None')}${log.workoutMins ? ` (${log.workoutMins}m)` : ''}</span>
           <span aria-hidden="true" style="display:inline-flex;">${ICONS.repeat}</span>
         </button>
       </div>
+
+      ${(log.steps || log.restingHr) ? `
+        <div class="divider-top row-between text-xs tabular">
+          <span class="muted">Health Connect</span>
+          <span style="font-weight:600;">
+            ${[
+              log.steps ? `${Number(log.steps).toLocaleString()} steps` : '',
+              log.restingHr ? `${log.restingHr} bpm RHR` : ''
+            ].filter(Boolean).join(' · ')}
+          </span>
+        </div>
+      ` : ''}
 
       <div class="divider-top row-between">
         <div>
