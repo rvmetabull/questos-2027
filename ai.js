@@ -1,25 +1,25 @@
-// QuestOS 2027 — Multi-Provider OpenAI-Compatible AI Coach Client (BYOK)
-// Supports OpenRouter (default), Google Gemini Direct, Groq, and any Custom endpoint.
+// Superfocus (internal: QuestOS 2027) — Multi-Provider OpenAI-Compatible AI Coach Client (BYOK)
+// Defaults to Google Gemini (gemini-helium) on the free tier + live Load Models discovery.
 
 import { computeMetrics, dateKey, getQuarterProgress, getRecentDateKeys, isoWeekKey } from './store.js';
 
 const AI_CFG_KEY = 'questos_ai_config_v1';
 
 export const AI_PRESETS = {
-  openrouter: {
-    label: 'OpenRouter (Default)',
-    url: 'https://openrouter.ai/api/v1/chat/completions',
-    model: 'google/gemini-2.5-flash'
-  },
   gemini: {
-    label: 'Google Gemini',
+    label: 'Google Gemini (Free Tier)',
     url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-    model: 'gemini-2.5-flash'
+    model: 'gemini-helium'
   },
   groq: {
-    label: 'Groq',
+    label: 'Groq (Free Tier)',
     url: 'https://api.groq.com/openai/v1/chat/completions',
     model: 'llama-3.3-70b-versatile'
+  },
+  openrouter: {
+    label: 'OpenRouter (:free)',
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    model: 'openrouter/free'
   },
   custom: {
     label: 'Custom OpenAI',
@@ -31,20 +31,14 @@ export const AI_PRESETS = {
 export function loadAIConfig() {
   try {
     const raw = localStorage.getItem(AI_CFG_KEY);
-    return raw ? JSON.parse(raw) : {
-      provider: 'openrouter',
-      url: AI_PRESETS.openrouter.url,
-      model: AI_PRESETS.openrouter.model,
-      apiKey: ''
-    };
-  } catch {
-    return {
-      provider: 'openrouter',
-      url: AI_PRESETS.openrouter.url,
-      model: AI_PRESETS.openrouter.model,
-      apiKey: ''
-    };
-  }
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return {
+    provider: 'gemini',
+    url: AI_PRESETS.gemini.url,
+    model: AI_PRESETS.gemini.model,
+    apiKey: ''
+  };
 }
 
 export function saveAIConfig(cfg) {
@@ -55,6 +49,46 @@ export function isAIConfigured(cfg = loadAIConfig()) {
   return Boolean(cfg && cfg.url?.trim() && cfg.model?.trim() && cfg.apiKey?.trim());
 }
 
+// Live model discovery for Gemini / OpenRouter / Groq
+export async function fetchAvailableModels(cfg = loadAIConfig()) {
+  const key = (cfg.apiKey || '').trim();
+  const url = (cfg.url || '').trim();
+  if (!key) throw new Error('ENTER_API_KEY_FIRST');
+
+  if (cfg.provider === 'gemini' || url.includes('generativelanguage.googleapis.com')) {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`);
+    if (res.status === 400 || res.status === 401 || res.status === 403) throw new Error('AI_AUTH_ERROR');
+    if (!res.ok) throw new Error(`HTTP_${res.status}`);
+    const json = await res.json();
+    const list = (json.models || [])
+      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map((m) => ({
+        id: String(m.name || '').replace(/^models\//, ''),
+        label: m.displayName ? `${String(m.name || '').replace(/^models\//, '')} — ${m.displayName}` : String(m.name || '').replace(/^models\//, '')
+      }))
+      .filter((m) => m.id && !/embedding|imagen|veo|aqa|tts|audio/i.test(m.id));
+    // Surface helium / flash models first
+    list.sort((a, b) => {
+      const rank = (id) => (/helium/i.test(id) ? 0 : /flash/i.test(id) ? 1 : /pro/i.test(id) ? 2 : 3);
+      return rank(a.id) - rank(b.id) || b.id.localeCompare(a.id);
+    });
+    return list;
+  }
+
+  // OpenAI-compatible /models endpoint (Groq, OpenRouter, Custom)
+  const modelsUrl = url.replace(/\/chat\/completions\/?$/, '/models');
+  const res = await fetch(modelsUrl, { headers: { Authorization: `Bearer ${key}` } });
+  if (res.status === 401 || res.status === 403) throw new Error('AI_AUTH_ERROR');
+  if (!res.ok) throw new Error(`HTTP_${res.status}`);
+  const json = await res.json();
+  let list = (json.data || []).map((m) => ({ id: m.id, label: m.name ? `${m.id} — ${m.name}` : m.id }));
+  if (url.includes('openrouter.ai')) {
+    const freeOnly = list.filter((m) => m.id.endsWith(':free') || m.id === 'openrouter/free');
+    if (freeOnly.length) list = [{ id: 'openrouter/free', label: 'openrouter/free — Auto Free Router' }, ...freeOnly.filter((m) => m.id !== 'openrouter/free')];
+  }
+  return list.slice(0, 60);
+}
+
 export function buildRollingContext(data) {
   const today = dateKey();
   const last14 = getRecentDateKeys(14);
@@ -62,60 +96,48 @@ export function buildRollingContext(data) {
   for (const k of last14) {
     if (data.dailyLogs?.[k]) recentLogs[k] = data.dailyLogs[k];
   }
-  const revKeys = Object.keys(data.weeklyReviews || {}).sort().slice(-2);
-  const recentReviews = {};
-  for (const rk of revKeys) recentReviews[rk] = data.weeklyReviews[rk];
-
   return {
     today,
     currentWeek: isoWeekKey(),
     quarterProgress: getQuarterProgress(data),
     metrics: computeMetrics(data),
     profile: data.profile,
-    quests: data.quests,
-    maintenance: data.maintenance,
-    blueprint: data.blueprint,
+    goals: data.goals,
+    habitDefs: data.habitDefs,
     recentLogs14d: recentLogs,
-    openInbox: (data.inbox || []).filter((i) => !i.done).slice(0, 20),
-    recentReviews
+    reviews: data.reviews,
+    archivedQuartersCount: (data.archivedQuarters || []).length
   };
 }
 
-const SYSTEM_PROMPT = `You are the QuestOS Execution Coach.
-Persona: Blunt, tough-love, direct accountability coach. Zero fluff, zero empty cheerleading, zero therapy-speak. Focus strictly on execution gaps, recurring triggers, and concrete system fixes (treat slip-ups as system errors to patch immediately).
+const SYSTEM_PROMPT = `You are the Superfocus Personal Coach.
+Scope: Strictly personal life, health, fitness, sleep, family, guitar/hobbies, and creative YouTube goals. NEVER suggest office/corporate work tasks (work is tracked separately in Asana).
+Tone: Direct, encouraging, analytical, practical, and zero fluff. Treat slip-ups as system tweaks, never guilt.
 
-You receive the user's live QuestOS 14-day JSON context (quests, dailyLogs, metrics, blueprint schedule, openInbox, recentReviews).
+You receive the user's live 14-day JSON context (goals with steps & completedAt history, habitDefs, dailyLogs including Fitbit steps/weight/workouts/sleep, metrics, and past reviews).
 
 ALWAYS respond with a SINGLE valid JSON object (no markdown fences outside JSON) matching this exact schema:
 {
-  "reply": "Concise, blunt 2-4 sentence response or bullet summary.",
-  "insightBullets": ["Only for insights mode: 3 sharp bullets calling out sleep %, excuses, WMQ deep thinking, weight pace, and YT cap."],
-  "recommendations": [
-    {
-      "title": "Short imperative fix (3-6 words)",
-      "detail": "1 sentence citing exact data pattern",
-      "actions": [/* optional 1-2 proposedActions below */]
-    }
-  ],
+  "reply": "Concise, clear 2-4 sentence coaching response.",
   "proposedActions": [
-    /* Include ONLY when user asks to log, capture, sort a brain dump, edit a quest, edit schedule, update profile, or draft review */
+    /* Include ONLY when the user asks to log habits/activity, update today's focus, add/complete goal steps, tweak targets, or save a weekly/monthly/quarterly review. */
     /* Supported action shapes:
-      {"type":"update_today","label":"Human-readable diff","date":"YYYY-MM-DD (optional)","patch":{"weightKg":74.2,"workout":"Bands","bedOnTime":false,"audioChores":true,"sleepExcuse":"Late Sync","sunlight":true,"meditation":true,"deepThink":true,"sonTime":true,"guitar":true,"ytMins":60}}
-      {"type":"set_adventure","label":"Set Today's Adventure -> ...","value":"..."}
-      {"type":"add_inbox","label":"Watchlist: ...","item":{"text":"...","bucket":"watchlist|wmq|youtube|admin"}}
-      {"type":"update_quest","label":"Update Quest ...","questId":"wmq|lmq|sq|new_id","patch":{"title":"...","target":"...","phase":"...","status":"green|yellow|red","antiGoal":"...","addMove":"...","woop":{"obstacle":"...","plan":"..."}}}
-      {"type":"update_schedule","label":"Move Tue block -> ...","day":"Mon|Tue|Wed|Thu|Fri|Sat|Sun","op":"add|remove|replace_day","block":{"time":"...","label":"...","tag":"..."},"matchText":"...","blocks":[...]}
-      {"type":"update_maintenance","label":"Add maintenance ...","op":"add|remove","value":"..."}
-      {"type":"update_profile","label":"Update cap -> 5h","patch":{"ytWeeklyCapMins":300,"bedtimeCutoff":"22:45","q1TargetWeightKg":72.0,"sleepTargetPct":80}}
-      {"type":"draft_review","label":"Draft weekly review","patch":{"wins":["...","..."],"improvement":"...","top3":["...","...","..."]}}
+      {"type":"update_today","label":"Today: Meditation ✓, Guitar 15m ✓","date":"YYYY-MM-DD (optional)","patch":{"meditation":true,"guitar":true,"sunlight":true,"sonTime":true,"audioChores":true,"bedOnTime":true,"weightKg":86.5,"workout":"Walk"}}
+      {"type":"set_focus","label":"Today's Focus -> ...","value":"..."}
+      {"type":"add_goal_step","label":"YouTube Goal: + Script Episode #2 (Jan W2)","goalId":"youtube|health|sleep|personal","title":"...","targetWhen":"Jan W2"}
+      {"type":"complete_goal_step","label":"Complete step: ...","goalId":"youtube","matchTitle":"..."}
+      {"type":"update_goal","label":"Update Goal status -> On track","goalId":"sleep","patch":{"status":"green|yellow|red","title":"...","why":"..."}}
+      {"type":"add_habit","label":"Add habit: Read 15m","habitLabel":"Read 15m","group":"Morning|Anytime|Evening","goalId":"personal"}
+      {"type":"update_profile","label":"Target Weight -> 78 kg","patch":{"targetWeightKg":78,"bedtimeCutoff":"22:45","windDownTime":"22:15","workoutsPerWeekTarget":5}}
+      {"type":"save_review","label":"Save Weekly Review","cadence":"weekly|monthly|quarterly","summary":"...","wins":["..."],"nextFocus":"..."}
     */
   ]
 }
 
 Rules:
-- Never fabricate data the user did not mention when generating proposedActions.
-- Keep labels crystal clear so the user can approve/uncheck each action in 2 seconds.
-- If the user asks a pure question with no requested changes, set proposedActions to [].`;
+- Never fabricate data the user did not mention when creating proposedActions.
+- Keep action labels short and crystal-clear for 1-tap Accept/Reject review.
+- If the user only asks a question, return proposedActions: [].`;
 
 function parseModelJSON(rawText) {
   const cleaned = (rawText || '').trim();
@@ -155,7 +177,7 @@ async function callChatCompletion(messages, cfg = loadAIConfig()) {
   };
   if (cfg.url.includes('openrouter.ai')) {
     headers['HTTP-Referer'] = location.origin;
-    headers['X-Title'] = 'QuestOS 2027';
+    headers['X-Title'] = 'Superfocus';
   }
   const res = await fetch(cfg.url.trim(), {
     method: 'POST',
@@ -177,36 +199,6 @@ async function callChatCompletion(messages, cfg = loadAIConfig()) {
   return parseModelJSON(content);
 }
 
-export async function generateCoachInsights(data, cfg = loadAIConfig()) {
-  const ctx = buildRollingContext(data);
-  const userMsg = `Analyze my last 14 days of QuestOS data. Give a blunt, tough-love execution diagnosis in "insightBullets" (exactly 3 sharp bullets) and 1–2 concrete "recommendations" with actionable proposed fixes (such as adjusting a schedule block, adding a capture, or updating a quest status) where justified by the data.\n\nCONTEXT:\n${JSON.stringify(ctx)}`;
-  const parsed = await callChatCompletion([
-    { role: 'system', content: SYSTEM_PROMPT },
-    { role: 'user', content: userMsg }
-  ], cfg);
-
-  const bullets = Array.isArray(parsed.insightBullets) && parsed.insightBullets.length
-    ? parsed.insightBullets.slice(0, 4)
-    : [parsed.reply || 'Log a few days on Today to unlock pattern insights.'];
-
-  const recommendations = Array.isArray(parsed.recommendations)
-    ? parsed.recommendations.slice(0, 2).map((r, i) => ({
-        id: `rec_${Date.now()}_${i}`,
-        title: r.title || 'Apply Coach Fix',
-        detail: r.detail || '',
-        actions: hydrateActions(r.actions),
-        applied: false
-      }))
-    : [];
-
-  return {
-    generatedAt: new Date().toISOString(),
-    model: cfg.model,
-    bullets,
-    recommendations
-  };
-}
-
 export async function sendCoachTurn(data, history, userText, cfg = loadAIConfig()) {
   const ctx = buildRollingContext(data);
   const trimmedHistory = (history || [])
@@ -214,7 +206,7 @@ export async function sendCoachTurn(data, history, userText, cfg = loadAIConfig(
     .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.text }));
 
   const messages = [
-    { role: 'system', content: `${SYSTEM_PROMPT}\n\nLIVE_QUESTOS_CONTEXT:\n${JSON.stringify(ctx)}` },
+    { role: 'system', content: `${SYSTEM_PROMPT}\n\nLIVE_SUPERFOCUS_CONTEXT:\n${JSON.stringify(ctx)}` },
     ...trimmedHistory,
     { role: 'user', content: userText }
   ];
@@ -223,21 +215,19 @@ export async function sendCoachTurn(data, history, userText, cfg = loadAIConfig(
   return {
     id: 'm_' + Date.now(),
     role: 'coach',
-    text: parsed.reply || 'Parsed your input. Review the proposed changes below.',
+    text: parsed.reply || 'Here is what I drafted — review and tap Accept to apply.',
     actions: hydrateActions(parsed.proposedActions),
-    applied: false
+    status: 'pending' // pending | accepted | rejected
   };
 }
 
-// Zero-key / offline 1-tap Copy Context + Prompt fallback
-export function buildClipboardPrompt(data) {
+export function buildClipboardPrompt(data, reviewType = 'weekly') {
   const ctx = buildRollingContext(data);
-  return `Act as a blunt, tough-love execution coach (zero fluff, zero empty praise). Review my live QuestOS Q1 data below and call out:
-1. Where my 10:45 PM First Domino / sleep % or workout pace is slipping and the exact system fix.
-2. Whether my Work Main Quest deep thinking is happening consistently.
-3. Whether my YouTube Side Quest stays cleanly inside the weekly cap.
-4. The single highest-leverage move for the next 48 hours.
+  return `Act as my direct, practical Personal Life & Health Coach (zero office/work tasks). Run a concise ${reviewType} review of my Superfocus data below:
+1. Weight, workout, steps & ≤10:45 PM sleep patterns + one concrete adjustment.
+2. Progress on my personal goals & completed steps.
+3. Highest-leverage personal focus for the next 7 days.
 
-QUESTOS DATA:
+DATA:
 ${JSON.stringify(ctx, null, 2)}`;
 }

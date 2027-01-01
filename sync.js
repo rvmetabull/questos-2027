@@ -1,4 +1,4 @@
-// QuestOS 2027 — GitHub Contents API Sync (Optimistic Local-First + 409 Auto-Merge) + Export
+// Superfocus (internal: QuestOS 2027) — GitHub Contents API Sync (Optimistic Local-First + 409 Auto-Merge) + Export
 
 const GH_CFG_KEY = 'questos_gh_config_v1';
 
@@ -62,7 +62,7 @@ export async function pullFromGitHub(cfg = loadGitHubConfig()) {
   return { data: JSON.parse(decoded), sha: payload.sha };
 }
 
-// Deterministic merge by date / id / week using updatedAt timestamps
+// Deterministic merge by date / goal / review preserving Fitbit telemetry from whichever side synced latest
 export function mergeData(local, remote) {
   if (!remote) return local;
   if (!local) return remote;
@@ -71,8 +71,7 @@ export function mergeData(local, remote) {
   const base = structuredClone(localNewer ? local : remote);
   const other = localNewer ? remote : local;
 
-  // Merge dailyLogs by date (latest updatedAt wins, while preserving Health Connect telemetry from whichever side synced more recently)
-  const HEALTH_KEYS = ['sleepBedtime', 'sleepWakeTime', 'sleepHours', 'steps', 'restingHr', 'workoutMins', 'workoutTypes', 'healthSyncedAt'];
+  const HEALTH_KEYS = ['sleepBedtime', 'sleepWakeTime', 'sleepHours', 'steps', 'restingHr', 'workoutMins', 'workoutTypes', 'weightKg', 'healthSyncedAt'];
   const mergedLogs = { ...(other.dailyLogs || {}), ...(base.dailyLogs || {}) };
   for (const date of Object.keys(other.dailyLogs || {})) {
     const a = base.dailyLogs?.[date];
@@ -86,30 +85,26 @@ export function mergeData(local, remote) {
         for (const hk of HEALTH_KEYS) {
           if (loser[hk] !== undefined && loser[hk] !== null) winner[hk] = loser[hk];
         }
+        if (loser.workoutTypes) winner.workout = loser.workoutTypes;
       }
       mergedLogs[date] = winner;
     }
   }
   base.dailyLogs = mergedLogs;
 
-  // Merge inbox by id (latest updatedAt wins)
-  const inboxMap = new Map();
-  for (const item of [...(other.inbox || []), ...(base.inbox || [])]) {
-    const prev = inboxMap.get(item.id);
-    if (!prev || (item.updatedAt || '') >= (prev.updatedAt || '')) {
-      inboxMap.set(item.id, structuredClone(item));
-    }
+  // Preserve newer goals/habitDefs if remote only had v1 from Apps Script bridge
+  if (!Array.isArray(base.goals) && Array.isArray(other.goals)) {
+    base.goals = structuredClone(other.goals);
   }
-  base.inbox = Array.from(inboxMap.values()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  if (!Array.isArray(base.habitDefs) && Array.isArray(other.habitDefs)) {
+    base.habitDefs = structuredClone(other.habitDefs);
+  }
 
-  // Merge weeklyReviews by week key
-  const mergedRev = { ...(other.weeklyReviews || {}), ...(base.weeklyReviews || {}) };
-  for (const wk of Object.keys(other.weeklyReviews || {})) {
-    const a = base.weeklyReviews?.[wk];
-    const b = other.weeklyReviews[wk];
-    if (!a || (b.updatedAt || '') > (a.updatedAt || '')) mergedRev[wk] = structuredClone(b);
+  // Merge reviews across weekly / monthly / quarterly
+  base.reviews = base.reviews || { weekly: {}, monthly: {}, quarterly: {} };
+  for (const cad of ['weekly', 'monthly', 'quarterly']) {
+    base.reviews[cad] = { ...(other.reviews?.[cad] || {}), ...(base.reviews[cad] || {}) };
   }
-  base.weeklyReviews = mergedRev;
 
   base.updatedAt = new Date().toISOString();
   return base;
@@ -120,7 +115,7 @@ export async function pushToGitHub(data, knownSha, cfg = loadGitHubConfig()) {
 
   async function doPut(payloadData, sha) {
     const body = {
-      message: `QuestOS sync ${new Date().toISOString().slice(0, 16)}`,
+      message: `Superfocus sync ${new Date().toISOString().slice(0, 16)}`,
       content: toBase64Utf8(JSON.stringify(payloadData, null, 2) + '\n'),
       branch: cfg.branch || 'main'
     };
@@ -140,7 +135,6 @@ export async function pushToGitHub(data, knownSha, cfg = loadGitHubConfig()) {
   let attempt = await doPut(data, knownSha);
   if (!attempt.conflict) return { sha: attempt.sha, data: attempt.data, merged: false };
 
-  // Automatic 409 Conflict resolution: pull remote, merge deterministically, retry once
   const remote = await pullFromGitHub(cfg);
   const merged = mergeData(data, remote.data);
   attempt = await doPut(merged, remote.sha);
@@ -148,7 +142,7 @@ export async function pushToGitHub(data, knownSha, cfg = loadGitHubConfig()) {
   return { sha: attempt.sha, data: attempt.data, merged: true };
 }
 
-// ---------- Portable Exports (CSV for Google Sheets + JSON backup) ----------
+// ---------- Portable Exports (CSV + JSON backup) ----------
 function csvCell(v) {
   const s = v === null || v === undefined ? '' : String(v);
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -156,21 +150,21 @@ function csvCell(v) {
 
 export function buildDailyLogsCSV(data) {
   const cols = [
-    'Date', 'Adventure', 'Bed<=Cutoff', 'SleepBedtime', 'SleepWake', 'SleepHours',
+    'Date', 'PersonalFocus', 'FocusDone', 'Bed<=Cutoff', 'SleepBedtime', 'SleepWake', 'SleepHours',
     'AudioChores', 'Sunlight', 'Meditation', 'Workout', 'WorkoutMins',
-    'DeepThinking', 'SonTime', 'Guitar15m', 'WeightKg', 'Steps', 'RestingHR',
-    'YouTubeMins', 'SleepTrigger'
+    'SonTime', 'Guitar15m', 'WeightKg', 'Steps', 'RestingHR'
   ];
   const rows = [cols.join(',')];
   const dates = Object.keys(data.dailyLogs || {}).sort();
   for (const d of dates) {
     const l = data.dailyLogs[d];
     rows.push([
-      d, l.adventure, l.bedOnTime ? 'Yes' : 'No', l.sleepBedtime || '', l.sleepWakeTime || '', l.sleepHours ?? '',
+      d, l.adventure || '', l.focusDone ? 'Yes' : 'No',
+      l.bedOnTime ? 'Yes' : 'No', l.sleepBedtime || '', l.sleepWakeTime || '', l.sleepHours ?? '',
       l.audioChores ? 'Yes' : 'No', l.sunlight ? 'Yes' : 'No', l.meditation ? 'Yes' : 'No',
-      l.workout || 'None', l.workoutMins ?? '', l.deepThink ? 'Yes' : 'No', l.sonTime ? 'Yes' : 'No',
-      l.guitar ? 'Yes' : 'No', l.weightKg ?? '', l.steps ?? '', l.restingHr ?? '',
-      l.ytMins ?? 0, l.sleepExcuse || ''
+      l.workoutTypes || l.workout || 'None', l.workoutMins ?? '',
+      l.sonTime ? 'Yes' : 'No', l.guitar ? 'Yes' : 'No',
+      l.weightKg ?? '', l.steps ?? '', l.restingHr ?? ''
     ].map(csvCell).join(','));
   }
   return rows.join('\n') + '\n';

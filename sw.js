@@ -3,7 +3,7 @@
 // 2. Freshness is a separate background diff: read cached.clone().text() BEFORE respondWith().
 // 3. Every launched shell asset is precached and versioned together.
 
-const CACHE_NAME = 'questos-shell-2027-v3';
+const CACHE_NAME = 'questos-shell-2027-v4';
 
 const PRECACHE_URLS = [
   './',
@@ -83,7 +83,7 @@ self.addEventListener('fetch', (event) => {
         }
         return net;
       } catch {
-        return new Response('Offline — please reconnect once to cache QuestOS.', {
+        return new Response('Offline — please reconnect once to cache Superfocus.', {
           status: 503,
           headers: { 'Content-Type': 'text/plain;charset=utf-8' }
         });

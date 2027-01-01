@@ -1,77 +1,77 @@
-// QuestOS 2027 — Main Application Controller
-// Compact, zero-dependency ES module PWA with IndexedDB, GitHub 409-safe Sync,
-// Multi-provider AI Coach, Direct In-App Plan Editors, and 5-Palette Theming.
-
+// Superfocus (internal: QuestOS 2027) — Clean 3-Tab Personal OS Controller
 import { ICONS } from './icons.js';
 import {
-  idbGet, idbSet, requestPersistence, dateKey, isoWeekKey, shortDayName,
-  createDefaultData, ensureTodayLog, getQuarterProgress, computeMetrics,
-  applyProposedAction, archiveAndStartNewQuarter
+  applyProposedAction,
+  computeMetrics,
+  createDefaultData,
+  dateKey,
+  ensureDayLog,
+  getLatestKnownWeight,
+  getProactiveRecommendation,
+  getQuarterProgress,
+  getRecentDateKeys,
+  getWorkoutLabel,
+  idbGet,
+  idbSet,
+  isHabitDone,
+  migrateData,
+  parseDateKey,
+  requestPersistence,
+  rolloverToNextQuarter,
+  setHabitDone
 } from './store.js';
 import {
-  loadGitHubConfig, saveGitHubConfig, isGitHubConfigured,
-  pullFromGitHub, pushToGitHub, mergeData, buildDailyLogsCSV, triggerDownload
+  buildDailyLogsCSV,
+  isGitHubConfigured,
+  loadGitHubConfig,
+  mergeData,
+  pullFromGitHub,
+  pushToGitHub,
+  saveGitHubConfig,
+  triggerDownload
 } from './sync.js';
 import {
-  AI_PRESETS, loadAIConfig, saveAIConfig, isAIConfigured,
-  generateCoachInsights, sendCoachTurn, buildClipboardPrompt
+  AI_PRESETS,
+  buildClipboardPrompt,
+  fetchAvailableModels,
+  isAIConfigured,
+  loadAIConfig,
+  saveAIConfig,
+  sendCoachTurn
 } from './ai.js';
 
 const THEME_KEY = 'questos_theme_v1';
 const INSTALL_DISMISS_KEY = 'questos_install_dismissed_v1';
 
 const PALETTES = [
-  { id: 'teal', name: 'Teal', light: '#0F766E', dark: '#2DD4BF' },
-  { id: 'cobalt', name: 'Cobalt', light: '#2563EB', dark: '#60A5FA' },
-  { id: 'terracotta', name: 'Terracotta', light: '#C2410C', dark: '#FB923C' },
-  { id: 'sage', name: 'Sage', light: '#166534', dark: '#4ADE80' },
-  { id: 'ink', name: 'Ink', light: '#18181B', dark: '#E4E4E7' }
-];
-
-const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-const WORKOUT_CYCLE = ['None', 'Yoga', 'Bands', 'Walk', 'Rest'];
-const SLEEP_EXCUSES = ['Late US Sync', 'Series Creep', 'Revenge Scroll', 'Family'];
-const BUCKETS = [
-  { id: 'watchlist', label: 'Watchlist' },
-  { id: 'wmq', label: 'Workspace' },
-  { id: 'youtube', label: 'YouTube' },
-  { id: 'admin', label: 'Admin' }
+  { id: 'teal', label: 'Teal', color: '#0F766E' },
+  { id: 'cobalt', label: 'Blue', color: '#2563EB' },
+  { id: 'sage', label: 'Green', color: '#166534' },
+  { id: 'terracotta', label: 'Warm', color: '#C2410C' },
+  { id: 'ink', label: 'Slate', color: '#27272A' }
 ];
 
 // ---------- Runtime State ----------
 let data = createDefaultData();
 let syncMeta = { sha: null, dirty: false, lastSyncedAt: null };
-let coachLocal = {
-  cachedInsight: null,
-  insightDataAt: null,
-  messages: [{
-    id: 'welcome',
-    role: 'coach',
-    text: 'Ready. Dictate a daily log, dump messy thoughts, ask me to tweak a quest/schedule, or tap Refresh Insights for an honest execution check. Nothing saves until you tap Apply.'
-  }]
-};
+let coachLocal = { messages: [] };
 
 const ui = {
-  tab: 'today',
-  planSeg: 'quests',
-  selectedDay: DAYS.includes(shortDayName()) ? shortDayName() : 'Mon',
-  editingDay: false,
-  editingBudget: false,
-  editingMaint: false,
-  captureBucket: 'watchlist',
-  inlineBucket: 'watchlist',
+  tab: 'goals', // goals | today | coach
+  selectedDate: dateKey(),
+  expandedCompleted: {}, // { [goalId]: boolean }
+  dismissedRecIds: {},
   settingsTab: 'general',
-  syncState: 'local', // 'local' | 'syncing' | 'synced' | 'offline' | 'auth_error' | 'error'
+  syncState: 'local', // local | syncing | synced | offline | auth_error | error
   coachBusy: false,
-  coachToast: '',
-  reviewSaved: false,
-  timer: { mode: 5, secondsLeft: 300, running: false, intervalId: null, tag: 'wmq' }
+  listening: false
 };
 
 let pushDebounce = null;
 let deferredInstallPrompt = null;
+let recognition = null;
 
-// ---------- Escaping & Formatting ----------
+// ---------- Helpers ----------
 function esc(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -81,54 +81,60 @@ function esc(str) {
     .replace(/'/g, '&#39;');
 }
 
-function fmtMMSS(sec) {
-  const m = String(Math.floor(sec / 60)).padStart(2, '0');
-  const s = String(sec % 60).padStart(2, '0');
-  return `${m}:${s}`;
+function fmtShortDate(dk = dateKey()) {
+  const dt = parseDateKey(dk);
+  return dt.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 }
 
-function fmtHeaderDate() {
-  const now = new Date();
-  const s = now.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
-  const qp = getQuarterProgress(data, now);
-  return `${s} · W${qp.weekNum}`;
+function fmtCompletedDate(iso) {
+  if (!iso) return '';
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return String(iso);
+  return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
-function statusInfo(st) {
-  if (st === 'green') return { label: 'On Track', cls: 'st-green', dot: 'var(--ok)' };
-  if (st === 'yellow') return { label: 'Plan Active', cls: 'st-yellow', dot: 'var(--warn)' };
-  return { label: 'Needs Fix', cls: 'st-red', dot: 'var(--err)' };
+function fmtHeaderMeta() {
+  const qp = getQuarterProgress(data);
+  const qLabel = (data.profile?.quarter || '2027-Q1').split('-')[1] || 'Q1';
+  return `${fmtShortDate(dateKey())} · ${qLabel} W${qp.weekNum}`;
 }
 
-function nextStatus(st) {
-  return st === 'green' ? 'yellow' : st === 'yellow' ? 'red' : 'green';
+function statusBadge(status) {
+  if (status === 'yellow') return { label: 'Adjust', cls: 'st-yellow', dot: 'var(--warn)' };
+  if (status === 'red') return { label: 'Off track', cls: 'st-red', dot: 'var(--err)' };
+  return { label: 'On track', cls: 'st-green', dot: 'var(--ok)' };
 }
 
-function bucketLabel(b) {
-  return BUCKETS.find((x) => x.id === b)?.label || 'Admin';
+function timeAgo(iso) {
+  if (!iso) return 'never';
+  const diffMins = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  if (diffMins < 1) return 'just now';
+  if (diffMins < 60) return `${diffMins}m ago`;
+  const hrs = Math.round(diffMins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return `${Math.round(hrs / 24)}d ago`;
 }
 
-// ---------- Theme Management (5 Palettes × Daylight / 10 PM Night / Auto) ----------
+// ---------- Theme Management ----------
 function loadThemePrefs() {
   try {
-    const raw = JSON.parse(localStorage.getItem(THEME_KEY) || '{}');
-    return { palette: raw.palette || 'teal', mode: raw.mode || 'auto' };
-  } catch {
-    return { palette: 'teal', mode: 'auto' };
-  }
+    return JSON.parse(localStorage.getItem(THEME_KEY) || '{}');
+  } catch { return {}; }
 }
 
 function applyTheme(palette, mode) {
-  localStorage.setItem(THEME_KEY, JSON.stringify({ palette, mode }));
+  const prefs = { palette: palette || 'teal', mode: mode || 'auto' };
+  localStorage.setItem(THEME_KEY, JSON.stringify(prefs));
   const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const resolved = mode === 'auto' ? (prefersDark ? 'dark' : 'light') : mode;
-  document.documentElement.setAttribute('data-palette', palette);
-  document.documentElement.setAttribute('data-mode', mode);
+  const resolved = prefs.mode === 'auto' ? (prefersDark ? 'dark' : 'light') : prefs.mode;
+
+  document.documentElement.setAttribute('data-palette', prefs.palette);
+  document.documentElement.setAttribute('data-mode', prefs.mode);
   document.documentElement.setAttribute('data-resolved-mode', resolved);
 
-  const pal = PALETTES.find((p) => p.id === palette) || PALETTES[0];
+  const pal = PALETTES.find((p) => p.id === prefs.palette) || PALETTES[0];
   const meta = document.getElementById('meta-theme-color');
-  if (meta) meta.setAttribute('content', resolved === 'dark' ? '#121417' : pal.light);
+  if (meta) meta.setAttribute('content', resolved === 'dark' ? '#111418' : pal.color);
 }
 
 // ---------- Persistence & Optimistic Sync ----------
@@ -139,795 +145,536 @@ async function persistLocal(markDirty = true) {
     idbSet('appData', data),
     idbSet('syncMeta', syncMeta)
   ]);
-  updateSyncBadge();
+  updateSyncIndicators();
   if (markDirty && isGitHubConfigured()) scheduleSyncPush();
 }
 
 async function persistCoachLocal() {
-  coachLocal.messages = (coachLocal.messages || []).slice(-20);
+  coachLocal.messages = (coachLocal.messages || []).slice(-24);
   await idbSet('coachLocal', coachLocal);
 }
 
-function updateSyncBadge() {
-  const dot = document.getElementById('sync-dot');
-  const lbl = document.getElementById('sync-label');
-  if (!dot || !lbl) return;
+function updateSyncIndicators() {
+  const gearDot = document.getElementById('gear-alert-dot');
+  const cardDot = document.getElementById('sync-status-dot');
+  const cardTitle = document.getElementById('sync-status-title');
+  const cardSub = document.getElementById('sync-status-sub');
+  const cfg = loadGitHubConfig();
 
-  if (!isGitHubConfigured()) {
-    lbl.textContent = 'Local';
-    dot.style.background = 'var(--muted)';
-    return;
+  let state = ui.syncState;
+  if (!isGitHubConfigured(cfg)) state = 'local';
+  else if (!navigator.onLine) state = 'offline';
+
+  // Only show subtle dot on gear icon when there is a problem or offline pending changes
+  if (gearDot) {
+    gearDot.hidden = !(state === 'auth_error' || state === 'error' || (state === 'offline' && syncMeta.dirty));
+    gearDot.style.background = (state === 'auth_error' || state === 'error') ? 'var(--err)' : 'var(--warn)';
   }
-  if (!navigator.onLine) {
-    lbl.textContent = syncMeta.dirty ? 'Offline*' : 'Offline';
-    dot.style.background = 'var(--warn)';
-    return;
+
+  if (cardDot && cardTitle && cardSub) {
+    if (state === 'local') {
+      cardDot.style.background = 'var(--muted)';
+      cardTitle.textContent = 'Local Only';
+      cardSub.textContent = 'Connect your private GitHub data repo to sync across devices.';
+    } else if (state === 'offline') {
+      cardDot.style.background = 'var(--warn)';
+      cardTitle.textContent = syncMeta.dirty ? 'Offline · Changes queued' : 'Offline';
+      cardSub.textContent = `${cfg.owner}/${cfg.repo} · Will sync when back online.`;
+    } else if (state === 'syncing') {
+      cardDot.style.background = 'var(--accent)';
+      cardTitle.textContent = 'Syncing…';
+      cardSub.textContent = `${cfg.owner}/${cfg.repo}`;
+    } else if (state === 'auth_error') {
+      cardDot.style.background = 'var(--err)';
+      cardTitle.textContent = 'Token Expired (401)';
+      cardSub.textContent = 'Update your Fine-Grained PAT below and tap Connect & Pull.';
+    } else if (state === 'error') {
+      cardDot.style.background = 'var(--err)';
+      cardTitle.textContent = 'Sync Retry Needed';
+      cardSub.textContent = 'Tap Sync Now to retry pushing to GitHub.';
+    } else {
+      cardDot.style.background = 'var(--ok)';
+      cardTitle.textContent = 'Connected & Synced';
+      cardSub.textContent = `${cfg.owner}/${cfg.repo} · Synced ${timeAgo(syncMeta.lastSyncedAt)}`;
+    }
   }
-  const map = {
-    syncing: ['Syncing', 'var(--accent)'],
-    synced: ['Synced', 'var(--ok)'],
-    auth_error: ['PAT Expired', 'var(--err)'],
-    error: ['Retry Sync', 'var(--warn)'],
-    local: [syncMeta.dirty ? 'Pending' : 'Synced', syncMeta.dirty ? 'var(--warn)' : 'var(--ok)']
-  };
-  const [text, color] = map[ui.syncState] || map.local;
-  lbl.textContent = text;
-  dot.style.background = color;
 }
 
 function scheduleSyncPush() {
   clearTimeout(pushDebounce);
-  pushDebounce = setTimeout(() => { flushSyncOutbox(); }, 1400);
+  pushDebounce = setTimeout(() => {
+    syncWithGitHub({ push: true });
+  }, 1500);
 }
 
-async function flushSyncOutbox(forcePullIfClean = false) {
-  if (!isGitHubConfigured()) { ui.syncState = 'local'; updateSyncBadge(); return; }
-  if (!navigator.onLine) { ui.syncState = 'offline'; updateSyncBadge(); return; }
+async function syncWithGitHub({ pull = false, push = false, toastEl = null } = {}) {
+  const cfg = loadGitHubConfig();
+  if (!isGitHubConfigured(cfg)) {
+    ui.syncState = 'local';
+    updateSyncIndicators();
+    return false;
+  }
+  if (!navigator.onLine) {
+    ui.syncState = 'offline';
+    updateSyncIndicators();
+    return false;
+  }
 
   ui.syncState = 'syncing';
-  updateSyncBadge();
+  updateSyncIndicators();
+
   try {
-    if (syncMeta.dirty) {
-      const res = await pushToGitHub(data, syncMeta.sha);
-      data = res.data;
-      syncMeta = { sha: res.sha, dirty: false, lastSyncedAt: new Date().toISOString() };
-      await Promise.all([idbSet('appData', data), idbSet('syncMeta', syncMeta)]);
-      ui.syncState = 'synced';
-      updateSyncBadge();
-      if (res.merged) render();
-    } else if (forcePullIfClean) {
-      const remote = await pullFromGitHub();
+    if (pull) {
+      const remote = await pullFromGitHub(cfg);
       if (remote.data) {
-        data = mergeData(data, remote.data);
-        syncMeta = { sha: remote.sha, dirty: false, lastSyncedAt: new Date().toISOString() };
-        await Promise.all([idbSet('appData', data), idbSet('syncMeta', syncMeta)]);
+        data = migrateData(mergeData(data, remote.data));
+        syncMeta.sha = remote.sha;
+        await idbSet('appData', data);
+        await idbSet('syncMeta', syncMeta);
+      } else {
+        push = true;
       }
-      ui.syncState = 'synced';
-      updateSyncBadge();
-      render();
-    } else {
-      ui.syncState = 'synced';
-      updateSyncBadge();
     }
+
+    if (push || syncMeta.dirty) {
+      const res = await pushToGitHub(data, syncMeta.sha, cfg);
+      data = migrateData(res.data);
+      syncMeta.sha = res.sha;
+      syncMeta.dirty = false;
+      syncMeta.lastSyncedAt = new Date().toISOString();
+      await Promise.all([idbSet('appData', data), idbSet('syncMeta', syncMeta)]);
+    } else {
+      syncMeta.lastSyncedAt = new Date().toISOString();
+      await idbSet('syncMeta', syncMeta);
+    }
+
+    ui.syncState = 'synced';
+    updateSyncIndicators();
+    render();
+    if (toastEl) toastEl.textContent = 'Synced with private GitHub repo.';
+    return true;
   } catch (err) {
-    ui.syncState = err.message === 'AUTH_EXPIRED' ? 'auth_error' : 'error';
-    updateSyncBadge();
+    if (err.message === 'AUTH_EXPIRED') {
+      ui.syncState = 'auth_error';
+      if (toastEl) toastEl.textContent = 'GitHub token expired (401). Paste a valid PAT.';
+    } else {
+      ui.syncState = 'error';
+      if (toastEl) toastEl.textContent = `Sync error: ${err.message}`;
+    }
+    updateSyncIndicators();
+    return false;
   }
 }
 
-// ---------- Shared Superfocus-Inspired W1..W12 Countdown Strip ----------
-function renderSeasonStrip() {
-  const qp = getQuarterProgress(data);
-  const label = qp.startsInDays > 0
-    ? `${esc(data.profile.quarter)} starts in ${qp.startsInDays}d`
-    : `${esc(data.profile.quarter)} · Day ${qp.dayNum} of ${qp.totalDays}`;
-  const right = qp.startsInDays > 0 ? '90d sprint' : `${qp.daysLeft}d left · W${qp.weekNum}/12`;
-  return `
-    <section class="card season-strip" aria-label="Quarter countdown">
-      <div class="row-between">
-        <span class="text-xs" style="font-weight:700;">${label}</span>
-        <span class="text-xs muted tabular">${right}</span>
-      </div>
-      <div class="season-dots" aria-hidden="true">
-        ${qp.weekDots.map((w) => `<div class="season-dot ${w.cls}" title="Week ${w.week}"></div>`).join('')}
-      </div>
-    </section>
-  `;
-}
-
-// ---------- TAB 1: TODAY ----------
-function renderToday() {
-  const today = dateKey();
-  const log = ensureTodayLog(data, today);
-  const m = computeMetrics(data);
-  const sleepTarget = data.profile?.sleepTargetPct ?? 80;
-  const sleepOk = m.sleepLogged === 0 || m.sleepPct >= sleepTarget;
-  const wtDelta = (log.weightKg - (data.profile?.startWeightKg ?? log.weightKg)).toFixed(1);
-  const wtSign = Number(wtDelta) > 0 ? '+' : '';
-  const nextWatch = (data.inbox || []).find((i) => i.bucket === 'watchlist' && !i.done);
-  const cutoff = data.profile?.bedtimeCutoff || '22:45';
-  const wkTarget = data.profile?.workoutsPerWeekTarget ?? 5;
+// ---------- SVG Compass Trajectory Chart (W1..W12) ----------
+function renderCompassSVG(qp, metrics) {
+  // X range from W1 (x=28) to W12 (x=264)
+  const currX = Math.round(28 + ((qp.weekNum - 1) / 11) * 236);
+  // Map compassScore (0..100) to Y (top On track ~16, middle Adjust ~46, bottom Off track ~74)
+  const currY = Math.round(76 - (metrics.compassScore / 100) * 60);
+  const startY = 48;
+  const midX = Math.round((28 + currX) / 2);
+  const projY = Math.max(14, currY - 8);
 
   return `
-    <!-- Flat Hairline KPI Strip -->
-    <div class="kpi-strip">
-      <div class="kpi-cell">
-        <div class="kpi-label">Sleep ≤${esc(cutoff)}</div>
-        <div class="kpi-val" style="color:${sleepOk ? 'var(--ok)' : 'var(--warn)'};">${m.sleepLogged ? `${m.sleepPct}%` : '—'}</div>
-      </div>
-      <div class="kpi-cell">
-        <div class="kpi-label">Weight (${wtSign}${wtDelta})</div>
-        <div class="kpi-val">${Number(log.weightKg).toFixed(1)} kg</div>
-      </div>
-      <div class="kpi-cell">
-        <div class="kpi-label">Workouts</div>
-        <div class="kpi-val">${m.workoutsWeek} / ${wkTarget}</div>
-      </div>
-    </div>
+    <svg viewBox="0 0 280 98" class="compass-svg" role="img" aria-label="Quarter Compass trajectory: Week ${qp.weekNum} of 12, score ${metrics.compassScore}%">
+      <rect x="0" y="6"  width="280" height="25" rx="5" fill="var(--ok)"   fill-opacity="0.10" />
+      <rect x="0" y="34" width="280" height="25" rx="5" fill="var(--warn)" fill-opacity="0.10" />
+      <rect x="0" y="62" width="280" height="22" rx="5" fill="var(--err)"  fill-opacity="0.08" />
 
-    <!-- Morning Manifesto (WMQ) -->
-    <section class="card">
-      <div class="row-between">
-        <h2>Today's Adventure</h2>
-        <span class="pill ${log.deepThink ? 'st-green' : 'st-muted'}">${log.deepThink ? 'Deep Think Done' : '9:30 AM WMQ'}</span>
-      </div>
-      <input id="today-adventure" class="input" type="text" aria-label="Today's Adventure"
-        placeholder="One high-leverage move today..." value="${esc(log.adventure)}" />
-      <div class="row-gap">
-        <button type="button" class="btn btn-primary" style="flex:1;" data-act="launch-timer" data-mins="45">
-          <span aria-hidden="true">${ICONS.play}</span><span>Start 45m Deep Think</span>
-        </button>
-        <button type="button" class="btn" data-act="launch-timer" data-mins="5">5m Rule</button>
-      </div>
-    </section>
+      <text x="6" y="19" font-size="10.5" fill="var(--ok)"   font-weight="600">On track</text>
+      <text x="6" y="47" font-size="10.5" fill="var(--warn)" font-weight="600">Adjust</text>
+      <text x="6" y="75" font-size="10.5" fill="var(--err)"  font-weight="600">Off track</text>
 
-    <!-- 10:45 PM First Domino Bedtime Lockdown -->
-    <section class="card">
-      <div>
-        <h2 class="row-gap">
-          <span style="color:var(--accent-fg);display:inline-flex;" aria-hidden="true">${ICONS.moon}</span>
-          <span>${esc(cutoff)} First Domino</span>
-        </h2>
-        <p class="text-xs muted" style="margin-top:3px;">Audio-only chores at 10 PM · park phone away from bed.</p>
-        ${(log.sleepBedtime || log.sleepHours) ? `
-          <p class="text-xs tabular" style="margin-top:4px;color:var(--accent-fg);font-weight:600;">
-            Health Connect: ${log.sleepBedtime ? esc(log.sleepBedtime) : '—'}${log.sleepWakeTime ? ' → ' + esc(log.sleepWakeTime) : ''}${log.sleepHours ? ' · ' + Number(log.sleepHours).toFixed(1) + 'h sleep' : ''}
-          </p>
-        ` : ''}
-      </div>
+      <line x1="${currX}" y1="6" x2="${currX}" y2="84" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1.2" />
 
-      ${nextWatch ? `
-        <div class="divider-top row-gap text-xs">
-          <span class="muted" style="display:inline-flex;" aria-hidden="true">${ICONS.film}</span>
-          <span class="muted">9:15 PM Slot:</span>
-          <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(nextWatch.text)}</strong>
-        </div>
-      ` : ''}
+      <path d="M 28 ${startY} Q ${midX} ${Math.round((startY + currY) / 2)}, ${currX} ${currY}"
+        fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" />
+      <path d="M ${currX} ${currY} Q ${Math.round((currX + 264) / 2)} ${Math.round((currY + projY) / 2)}, 264 ${projY}"
+        fill="none" stroke="var(--accent)" stroke-width="2" stroke-dasharray="4 4" stroke-linecap="round" opacity="0.65" />
+      <circle cx="${currX}" cy="${currY}" r="4.2" fill="var(--accent)" />
 
-      <div class="grid-2">
-        <button type="button" class="btn ${log.audioChores ? 'btn-primary' : ''}" aria-pressed="${log.audioChores}" data-toggle-habit="audioChores">
-          <span aria-hidden="true">${log.audioChores ? ICONS.check : ICONS.headphones}</span>
-          <span>Audio Chores</span>
-        </button>
-        <button type="button" class="btn ${log.bedOnTime ? 'btn-primary' : ''}" aria-pressed="${log.bedOnTime}" data-toggle-habit="bedOnTime">
-          <span aria-hidden="true">${log.bedOnTime ? ICONS.check : ICONS.moon}</span>
-          <span>Bed ≤${esc(cutoff)}</span>
-        </button>
-      </div>
-
-      ${!log.bedOnTime ? `
-        <div class="divider-top" style="display:flex;flex-direction:column;gap:8px;">
-          <span class="text-xs muted">If you missed ${esc(cutoff)} — tag the trigger for Coach (system error, no guilt):</span>
-          <div class="chip-row">
-            ${SLEEP_EXCUSES.map((ex) => `
-              <button type="button" class="chip ${log.sleepExcuse === ex ? 'active' : ''}" data-sleep-excuse="${esc(ex)}">${esc(ex)}</button>
-            `).join('')}
-          </div>
-        </div>
-      ` : ''}
-    </section>
-
-    <!-- Daily Rhythm & Repeat-Tap Weight Stepper -->
-    <section class="card">
-      <h2>Daily Rhythm</h2>
-      <div class="grid-2">
-        ${[
-          ['sunlight', 'Sunlight 6 AM'],
-          ['meditation', 'Meditation'],
-          ['deepThink', 'Deep Thinking'],
-          ['sonTime', 'Son Time'],
-          ['guitar', 'Guitar 15m']
-        ].map(([k, lbl]) => `
-          <button type="button" class="btn habit-btn ${log[k] ? 'btn-ok' : ''}" aria-pressed="${Boolean(log[k])}" data-toggle-habit="${k}">
-            <span>${lbl}</span>
-            <span aria-hidden="true" style="display:inline-flex;">${log[k] ? ICONS.check : ''}</span>
-          </button>
-        `).join('')}
-        <button type="button" class="btn habit-btn ${log.workout && log.workout !== 'None' ? 'btn-soft' : ''}" data-act="cycle-workout">
-          <span>Workout: ${esc(log.workout || 'None')}${log.workoutMins ? ` (${log.workoutMins}m)` : ''}</span>
-          <span aria-hidden="true" style="display:inline-flex;">${ICONS.repeat}</span>
-        </button>
-      </div>
-
-      ${(log.steps || log.restingHr) ? `
-        <div class="divider-top row-between text-xs tabular">
-          <span class="muted">Health Connect</span>
-          <span style="font-weight:600;">
-            ${[
-              log.steps ? `${Number(log.steps).toLocaleString()} steps` : '',
-              log.restingHr ? `${log.restingHr} bpm RHR` : ''
-            ].filter(Boolean).join(' · ')}
-          </span>
-        </div>
-      ` : ''}
-
-      <div class="divider-top row-between">
-        <div>
-          <div class="text-xs" style="font-weight:700;">Morning Weight</div>
-          <div class="text-xs muted">Q1 Target: ${esc(data.profile.q1TargetWeightKg)} kg</div>
-        </div>
-        <div class="stepper-wrap">
-          <button type="button" class="btn" data-step-weight="-0.1" aria-label="Decrease weight by 0.1 kg">−</button>
-          <span class="stepper-val">${Number(log.weightKg).toFixed(1)}</span>
-          <button type="button" class="btn" data-step-weight="0.1" aria-label="Increase weight by 0.1 kg">+</button>
-        </div>
-      </div>
-    </section>
-  `;
-}
-
-// ---------- TAB 2: FOCUS & CAPTURE ----------
-function renderFocus() {
-  const m = computeMetrics(data);
-  const capMins = data.profile?.ytWeeklyCapMins || 270;
-  const capHrs = (capMins / 60).toFixed(1);
-  const ytHrs = (m.ytMinsWeek / 60).toFixed(1);
-  const ytPct = Math.min(100, Math.round((m.ytMinsWeek / capMins) * 100));
-  const ytWarn = m.ytMinsWeek >= capMins * 0.85;
-  const openItems = (data.inbox || []).filter((i) => !i.done);
-  const doneItems = (data.inbox || []).filter((i) => i.done).slice(0, 5);
-  const todayLog = ensureTodayLog(data);
-
-  return `
-    <section class="card" style="text-align:center;">
-      <div class="seg" role="group" aria-label="Focus session tag">
-        <button type="button" class="seg-btn" aria-pressed="${ui.timer.tag === 'wmq'}" data-timer-tag="wmq">Workspace WMQ</button>
-        <button type="button" class="seg-btn" aria-pressed="${ui.timer.tag === 'youtube'}" data-timer-tag="youtube">YouTube SQ</button>
-      </div>
-
-      <div style="padding: 6px 0;">
-        <div id="timer-readout" class="timer-display">${fmtMMSS(ui.timer.secondsLeft)}</div>
-        <p class="text-xs muted" style="margin-top:6px;">
-          ${ui.timer.mode === 5 ? '5-Minute Rule: start small to break inertia.' : ui.timer.tag === 'wmq' ? esc(todayLog.adventure || 'Deep Thinking session') : 'Capped weekend YouTube sprint'}
-        </p>
-      </div>
-
-      <div class="grid-3">
-        ${[5, 25, 45].map((mins) => `
-          <button type="button" class="btn ${ui.timer.mode === mins ? 'btn-soft' : ''}" data-timer-preset="${mins}">${mins} min</button>
-        `).join('')}
-      </div>
-
-      <div class="row-gap">
-        <button type="button" class="btn btn-primary" style="flex:1;" data-act="timer-toggle">
-          ${ui.timer.running ? 'Pause' : 'Start Focus'}
-        </button>
-        <button type="button" class="btn" data-act="timer-reset">Reset</button>
-      </div>
-    </section>
-
-    <!-- Weekend YouTube Cap -->
-    <section class="card">
-      <div class="row-between">
-        <h2>Weekend YouTube Cap</h2>
-        <span class="text-xs tabular" style="font-weight:700;color:${ytWarn ? 'var(--warn)' : 'var(--accent-fg)'};">${ytHrs} / ${capHrs} hrs</span>
-      </div>
-      <div class="bar-track">
-        <div class="bar-fill" style="width:${ytPct}%;background:${ytWarn ? 'var(--warn)' : 'var(--accent)'};"></div>
-      </div>
-      <div class="row-between">
-        <span class="text-xs muted">${ytWarn ? 'Cap near — ship Shorts only & protect sleep.' : 'Weekend cap protects weekday bedtime.'}</span>
-        <div class="row-gap">
-          <button type="button" class="btn btn-sm" data-log-yt="-30">−30m</button>
-          <button type="button" class="btn btn-sm" data-log-yt="30">+30m</button>
-        </div>
-      </div>
-    </section>
-
-    <!-- Inline 5-Second Capture + Inbox -->
-    <section class="card">
-      <div class="row-between">
-        <h2>Capture Inbox</h2>
-        <span class="text-xs muted tabular">${openItems.length} open</span>
-      </div>
-
-      <form id="inline-capture-form" style="display:flex;flex-direction:column;gap:8px;">
-        <div class="row-gap">
-          <input id="inline-capture-input" class="input" type="text" aria-label="Capture open loop" placeholder="Park a thought, task, or movie title..." />
-          <button type="submit" class="btn btn-primary">Add</button>
-        </div>
-        <div class="chip-row">
-          ${BUCKETS.map((b) => `
-            <button type="button" class="chip ${ui.inlineBucket === b.id ? 'active' : ''}" data-inline-bucket="${b.id}">${b.label}</button>
-          `).join('')}
-        </div>
-      </form>
-
-      <div>
-        ${openItems.length === 0 ? `<p class="text-xs muted" style="padding:8px 0;">Inbox clear. Capture open loops here so your head stays quiet.</p>` : ''}
-        ${openItems.map((item) => `
-          <div class="list-row">
-            <button type="button" class="btn btn-sm" style="flex:1;justify-content:flex-start;border:none;background:transparent;padding:0;text-align:left;" data-toggle-inbox="${esc(item.id)}">
-              <span>${esc(item.text)}</span>
-            </button>
-            <span class="pill st-muted">${bucketLabel(item.bucket)}</span>
-            <button type="button" class="btn btn-sm" style="border:none;background:transparent;color:var(--muted);" data-del-inbox="${esc(item.id)}" aria-label="Delete item">${ICONS.trash}</button>
-          </div>
-        `).join('')}
-        ${doneItems.length ? `
-          <details class="divider-top">
-            <summary><span>Completed (${doneItems.length})</span><span aria-hidden="true">${ICONS.chev}</span></summary>
-            <div>
-              ${doneItems.map((item) => `
-                <div class="list-row" style="opacity:0.55;">
-                  <button type="button" class="btn btn-sm" style="flex:1;justify-content:flex-start;border:none;background:transparent;padding:0;text-align:left;text-decoration:line-through;" data-toggle-inbox="${esc(item.id)}">
-                    <span>${esc(item.text)}</span>
-                  </button>
-                  <button type="button" class="btn btn-sm" style="border:none;background:transparent;color:var(--muted);" data-del-inbox="${esc(item.id)}" aria-label="Delete completed item">${ICONS.trash}</button>
-                </div>
-              `).join('')}
-            </div>
-          </details>
-        ` : ''}
-      </div>
-    </section>
-  `;
-}
-
-// ---------- TAB 3: PLAN (DIRECT IN-APP EDITING FOR QUESTS, MAINTENANCE & 100-HR WEEK) ----------
-function renderPlan() {
-  const budgetList = data.budget || [];
-  const totalBudgetHrs = Math.round(budgetList.reduce((acc, b) => acc + (Number(b.hours) || 0), 0) * 10) / 10;
-  const blocks = data.blueprint?.[ui.selectedDay] || [];
-
-  return `
-    ${renderSeasonStrip()}
-
-    <div class="seg" role="group" aria-label="Plan view">
-      <button type="button" class="seg-btn" aria-pressed="${ui.planSeg === 'quests'}" data-plan-seg="quests">Q1 Quests (GPS)</button>
-      <button type="button" class="seg-btn" aria-pressed="${ui.planSeg === 'week'}" data-plan-seg="week">100-Hr Week</button>
-    </div>
-
-    ${ui.planSeg === 'quests' ? `
-      <div class="row-between">
-        <button type="button" class="btn btn-sm btn-soft" data-act="new-quest">
-          <span aria-hidden="true">${ICONS.plus}</span><span>Add Quest</span>
-        </button>
-        <button type="button" class="btn btn-sm" data-act="open-new-quarter">New Quarter</button>
-      </div>
-
-      ${(data.quests || []).map((q) => {
-        const st = statusInfo(q.status);
-        return `
-          <article class="card">
-            <div class="row-between" style="align-items:flex-start;">
-              <div style="min-width:0;flex:1;">
-                <h2>${esc(q.title)}</h2>
-                <p class="text-xs muted" style="margin-top:2px;">${esc(q.tier)}</p>
-              </div>
-              <button type="button" class="btn btn-sm ${st.cls}" style="border-color:transparent;" data-cycle-quest="${esc(q.id)}" title="Tap to cycle status">
-                <span class="dot" style="background:${st.dot};"></span>
-                <span>${st.label}</span>
-              </button>
-            </div>
-
-            <p class="text-xs">${esc(q.target)}</p>
-            ${q.phase ? `<p class="text-xs" style="font-weight:600;color:var(--accent-fg);">${esc(q.phase)}</p>` : ''}
-
-            <details class="divider-top">
-              <summary>
-                <span>GPS Moves, Anti-Goal &amp; WOOP</span>
-                <span aria-hidden="true">${ICONS.chev}</span>
-              </summary>
-              <div style="display:flex;flex-direction:column;gap:8px;padding-top:6px;" class="text-xs">
-                ${q.why ? `<p><strong class="muted">Why:</strong> ${esc(q.why)}</p>` : ''}
-                ${q.antiGoal ? `<p><strong class="muted">Anti-Goal:</strong> ${esc(q.antiGoal)}</p>` : ''}
-                ${(q.moves || []).length ? `
-                  <ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;">
-                    ${q.moves.map((mv) => `<li>${esc(mv)}</li>`).join('')}
-                  </ul>
-                ` : ''}
-                ${q.woop?.obstacle || q.woop?.plan ? `
-                  <p class="divider-top" style="color:var(--warn);">
-                    <strong>WOOP:</strong> ${esc(q.woop.obstacle || '')} → ${esc(q.woop.plan || '')}
-                  </p>
-                ` : ''}
-                <div class="row-between" style="padding-top:4px;">
-                  <span class="muted">Tip: Coach can also edit this via chat.</span>
-                  <button type="button" class="btn btn-sm" data-edit-quest="${esc(q.id)}">
-                    <span aria-hidden="true">${ICONS.edit}</span><span>Edit</span>
-                  </button>
-                </div>
-              </div>
-            </details>
-          </article>
-        `;
-      }).join('')}
-
-      <!-- Maintenance Mode Minimums (Directly Editable) -->
-      <section class="card">
-        <div class="row-between">
-          <h2>Maintenance Mode Minimums</h2>
-          <button type="button" class="btn btn-sm" data-act="toggle-edit-maint">${ui.editingMaint ? 'Done' : 'Edit'}</button>
-        </div>
-        <div class="chip-row">
-          ${(data.maintenance || []).map((item, idx) => `
-            <span class="chip" style="cursor:${ui.editingMaint ? 'pointer' : 'default'};" ${ui.editingMaint ? `data-del-maint="${idx}" title="Tap to remove"` : ''}>
-              <span>${esc(item)}</span>
-              ${ui.editingMaint ? `<span aria-hidden="true" style="color:var(--err);">×</span>` : ''}
-            </span>
-          `).join('')}
-        </div>
-        ${ui.editingMaint ? `
-          <form id="add-maint-form" class="row-gap">
-            <input id="add-maint-input" class="input" type="text" placeholder="Add weekly maintenance minimum..." required />
-            <button type="submit" class="btn btn-primary">Add</button>
-          </form>
-        ` : ''}
-      </section>
-    ` : `
-      <!-- 168-Hour Weekly Budget (Directly Editable) -->
-      <section class="card">
-        <div class="row-between">
-          <h2>168-Hour Weekly Budget</h2>
-          <div class="row-gap">
-            <span class="text-xs tabular" style="font-weight:700;color:${totalBudgetHrs === 168 ? 'var(--ok)' : 'var(--warn)'};">${totalBudgetHrs} / 168h</span>
-            <button type="button" class="btn btn-sm" data-act="toggle-edit-budget">${ui.editingBudget ? 'Done' : 'Edit'}</button>
-          </div>
-        </div>
-        <div class="bar-track" aria-hidden="true">
-          ${budgetList.map((b, i) => {
-            const pct = Math.max(2, Math.round(((Number(b.hours) || 0) / Math.max(168, totalBudgetHrs)) * 100));
-            const colors = ['var(--accent)', 'var(--text)', 'var(--ok)', 'var(--warn)', 'var(--muted)', 'var(--accent-fg)', 'var(--muted)', 'var(--border)'];
-            return `<div style="width:${pct}%;background:${colors[i % colors.length]};opacity:${i === 1 ? '0.72' : '0.88'};"></div>`;
-          }).join('')}
-        </div>
-
-        ${ui.editingBudget ? `
-          <div style="display:flex;flex-direction:column;gap:8px;">
-            ${budgetList.map((b) => `
-              <div class="row-between">
-                <span class="text-xs" style="flex:1;">${esc(b.label)}</span>
-                <input type="number" step="0.5" min="0" max="168" class="input tabular" style="width:84px;min-block-size:36px;" value="${b.hours}" data-budget-id="${esc(b.id)}" aria-label="Hours for ${esc(b.label)}" />
-              </div>
-            `).join('')}
-            ${totalBudgetHrs !== 168 ? `<p class="text-xs" style="color:var(--warn);">Total is ${totalBudgetHrs}h — adjust by ${(168 - totalBudgetHrs).toFixed(1)}h to balance your 168-hour week.</p>` : ''}
-          </div>
-        ` : `
-          <div class="grid-2 text-xs muted tabular">
-            ${budgetList.map((b) => `<span>${esc(b.label)}: <strong style="color:var(--text);">${b.hours}h</strong></span>`).join('')}
-          </div>
-        `}
-      </section>
-
-      <!-- 7-Day Switcher -->
-      <div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;">
-        ${DAYS.map((d) => `
-          <button type="button" class="btn btn-sm ${ui.selectedDay === d ? 'btn-primary' : ''}" style="padding:0;min-inline-size:0;" data-select-day="${d}">${d}</button>
-        `).join('')}
-      </div>
-
-      <!-- Selected Day Schedule (Directly Editable) -->
-      <section class="card">
-        <div class="row-between">
-          <h2>${ui.selectedDay} Schedule</h2>
-          <button type="button" class="btn btn-sm" data-act="toggle-edit-day">${ui.editingDay ? 'Done' : 'Edit Day'}</button>
-        </div>
-
-        ${!ui.editingDay ? `
-          <div>
-            ${blocks.length === 0 ? `<p class="text-xs muted">No blocks yet. Tap Edit Day or ask Coach to schedule ${ui.selectedDay}.</p>` : ''}
-            ${blocks.map((b) => `
-              <div class="list-row text-xs">
-                <span class="muted tabular" style="font-weight:600;width:76px;flex-shrink:0;">${esc(b.time)}</span>
-                <span style="flex:1;min-width:0;font-weight:500;">${esc(b.label)}</span>
-                <span class="pill st-muted">${esc(b.tag)}</span>
-              </div>
-            `).join('')}
-          </div>
-        ` : `
-          <div style="display:flex;flex-direction:column;gap:10px;">
-            ${blocks.map((b) => `
-              <div class="divider-top" style="display:flex;flex-direction:column;gap:6px;">
-                <div class="row-gap">
-                  <input class="input tabular" style="width:110px;min-block-size:38px;" value="${esc(b.time)}" placeholder="9:30–10:30" data-blk-id="${esc(b.id)}" data-blk-field="time" aria-label="Block time" />
-                  <input class="input" style="flex:1;min-block-size:38px;" value="${esc(b.tag)}" placeholder="Tag" data-blk-id="${esc(b.id)}" data-blk-field="tag" aria-label="Block tag" />
-                  <button type="button" class="btn btn-sm btn-err" data-del-blk="${esc(b.id)}" aria-label="Remove block">${ICONS.trash}</button>
-                </div>
-                <input class="input" style="min-block-size:38px;" value="${esc(b.label)}" placeholder="Activity description" data-blk-id="${esc(b.id)}" data-blk-field="label" aria-label="Block activity" />
-              </div>
-            `).join('')}
-            <button type="button" class="btn btn-soft btn-full" data-act="add-day-block">
-              <span aria-hidden="true">${ICONS.plus}</span><span>Add Block to ${ui.selectedDay}</span>
-            </button>
-          </div>
-        `}
-      </section>
-    `}
-  `;
-}
-
-// ---------- TAB 4: SUNDAY KEYSTONE REVIEW ----------
-function renderWeightSVG(series, targetWeight) {
-  const pts = series.length >= 2 ? series : [series[0], series[0]];
-  const vals = pts.map((p) => p.weight).concat([targetWeight]);
-  const maxW = Math.max(...vals) + 0.6;
-  const minW = Math.min(...vals) - 0.6;
-  const span = Math.max(1, maxW - minW);
-
-  const x0 = 28, x1 = 300, y0 = 18, y1 = 68;
-  const mapX = (i) => x0 + (pts.length === 1 ? 0 : (i / (pts.length - 1)) * (x1 - x0));
-  const mapY = (w) => y0 + ((maxW - w) / span) * (y1 - y0);
-
-  const poly = pts.map((p, i) => `${mapX(i).toFixed(1)},${mapY(p.weight).toFixed(1)}`).join(' ');
-  const goalY = mapY(targetWeight).toFixed(1);
-  const first = pts[0];
-  const last = pts[pts.length - 1];
-
-  return `
-    <svg viewBox="0 0 320 92" style="width:100%;height:92px;overflow:visible;" role="img" aria-label="Weight progress chart">
-      <line x1="${x0}" y1="${goalY}" x2="${x1}" y2="${goalY}" stroke="var(--border)" stroke-dasharray="4 4" />
-      <polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${poly}" />
-      <circle cx="${mapX(0).toFixed(1)}" cy="${mapY(first.weight).toFixed(1)}" r="3.5" fill="var(--accent)" />
-      <circle cx="${mapX(pts.length - 1).toFixed(1)}" cy="${mapY(last.weight).toFixed(1)}" r="4.5" fill="var(--accent)" />
-      <text x="${x0}" y="13" font-size="12" fill="var(--muted)">${first.weight.toFixed(1)}</text>
-      <text x="${x1 - 30}" y="13" font-size="12" font-weight="700" fill="var(--text)">${last.weight.toFixed(1)}</text>
-      <text x="${x0}" y="86" font-size="12" fill="var(--muted)">Start → Now</text>
-      <text x="${x1 - 62}" y="86" font-size="12" fill="var(--ok)">Goal ${Number(targetWeight).toFixed(1)}</text>
+      <text x="22"  y="96" font-size="10.5" fill="var(--muted)">W1</text>
+      <text x="96"  y="96" font-size="10.5" fill="var(--muted)">W4</text>
+      <text x="176" y="96" font-size="10.5" fill="var(--muted)">W8</text>
+      <text x="248" y="96" font-size="10.5" fill="var(--muted)">W12</text>
     </svg>
   `;
 }
 
-function renderReview() {
-  const wk = isoWeekKey();
+// ---------- TAB 1: GOALS (Home) ----------
+function renderGoals() {
+  const qp = getQuarterProgress(data);
   const m = computeMetrics(data);
-  if (!data.weeklyReviews) data.weeklyReviews = {};
-  const rev = data.weeklyReviews[wk] || {
-    wins: ['', ''],
-    improvement: '',
-    statuses: Object.fromEntries((data.quests || []).map((q) => [q.id, q.status])),
-    joy: 7,
-    top3: ['', '', ''],
-    coachSummary: ''
-  };
-  const wkTarget = data.profile?.workoutsPerWeekTarget ?? 5;
-  const pastKeys = Object.keys(data.weeklyReviews).filter((k) => k !== wk).sort().reverse();
+  const overall = statusBadge(m.compassBand);
+  const rec = getProactiveRecommendation(data, m);
+  const showRec = rec && !ui.dismissedRecIds[rec.id];
+  const cutoff = data.profile?.bedtimeCutoff || '22:45';
+  const windDown = data.profile?.windDownTime || '22:15';
 
-  return `
-    <!-- Auto-Computed Rollup + Weight Path -->
-    <section class="card">
-      <div class="row-between">
-        <h2>${esc(wk)} Rollup</h2>
-        <span class="text-xs muted">Auto-computed</span>
-      </div>
-      <div class="grid-4 tabular" style="text-align:center;padding:4px 0;">
-        <div><div class="text-xs muted">Sleep</div><div class="text-sm" style="font-weight:700;color:${m.sleepPct >= (data.profile.sleepTargetPct || 80) ? 'var(--ok)' : 'var(--warn)'};">${m.sleepLogged ? `${m.sleepPct}%` : '—'}</div></div>
-        <div style="border-left:1px solid var(--border);"><div class="text-xs muted">Workouts</div><div class="text-sm" style="font-weight:700;">${m.workoutsWeek}/${wkTarget}</div></div>
-        <div style="border-left:1px solid var(--border);"><div class="text-xs muted">Avg Wt</div><div class="text-sm" style="font-weight:700;">${m.avgWeight7.toFixed(1)}</div></div>
-        <div style="border-left:1px solid var(--border);"><div class="text-xs muted">YT Hrs</div><div class="text-sm" style="font-weight:700;">${(m.ytMinsWeek / 60).toFixed(1)}h</div></div>
-      </div>
-      <div class="divider-top">
-        <div class="row-between text-xs" style="margin-bottom:4px;">
-          <span style="font-weight:700;">Weight Path</span>
-          <span class="muted tabular">${esc(data.profile.startWeightKg)} → ${esc(data.profile.q1TargetWeightKg)} kg</span>
-        </div>
-        ${renderWeightSVG(m.weightSeries, data.profile.q1TargetWeightKg)}
-      </div>
-      ${rev.coachSummary ? `
-        <div class="divider-top text-xs" style="display:flex;flex-direction:column;gap:4px;">
-          <strong style="color:var(--accent-fg);">Pinned Coach Verdict</strong>
-          <p class="muted">${esc(rev.coachSummary)}</p>
-        </div>
-      ` : ''}
-    </section>
+  const goalCards = (data.goals || []).map((g) => {
+    const steps = Array.isArray(g.steps) ? g.steps : [];
+    const openSteps = steps.filter((s) => !s.done);
+    const doneSteps = steps.filter((s) => s.done);
+    const showCompleted = Boolean(ui.expandedCompleted[g.id]);
 
-    <!-- 2:1 Wins-to-Improvements + Quest R/Y/G + Joy + Top 3 -->
-    <form id="review-form" class="card">
-      <div class="row-between">
-        <h2>2:1 Wins to Improvements</h2>
-        <span class="text-xs" style="color:var(--ok);font-weight:600;">Gratitude rule</span>
-      </div>
-      <label class="field-label">Win #1
-        <input class="input" name="win0" value="${esc(rev.wins?.[0] || '')}" placeholder="Something that went well this week..." />
-      </label>
-      <label class="field-label">Win #2
-        <input class="input" name="win1" value="${esc(rev.wins?.[1] || '')}" placeholder="Second win (2:1 ratio)..." />
-      </label>
-      <label class="field-label">One System Improvement
-        <input class="input" name="improvement" value="${esc(rev.improvement || '')}" placeholder="System fix for next week..." />
-      </label>
+    // Derive live progress bar + summary per goal type
+    let pct = 0;
+    let barCls = '';
+    let summaryHtml = '';
+    let computedStatus = g.status || 'green';
 
-      <div class="divider-top" style="display:flex;flex-direction:column;gap:8px;">
-        <div class="row-between">
-          <label for="rev-joy" class="text-sm" style="font-weight:700;">Joy Score</label>
-          <span id="rev-joy-val" class="text-sm tabular" style="font-weight:700;color:var(--accent-fg);">${rev.joy ?? 7} / 10</span>
-        </div>
-        <input id="rev-joy" name="joy" type="range" min="1" max="10" value="${rev.joy ?? 7}" />
-      </div>
+    if (g.metric?.type === 'health_weight_workouts' || g.id === 'health') {
+      const wkPct = Math.min(100, Math.round((m.workoutsWeek / m.wkTarget) * 100));
+      pct = Math.max(m.weightPct, wkPct);
+      barCls = 'ok';
+      computedStatus = m.workoutsWeek >= Math.ceil(m.wkTarget / 2) ? 'green' : 'yellow';
+      summaryHtml = `<span><strong>${m.latestWeight.toFixed(1)} → ${m.targetWeight.toFixed(0)} kg</strong> · ${m.workoutsWeek}/${m.wkTarget} workouts</span>`;
+    } else if (g.metric?.type === 'sleep_consistency' || g.id === 'sleep') {
+      pct = m.sleepLogged ? m.sleepPct : (m.sleepHitsWeek * 20);
+      const tgt = data.profile?.sleepTargetPct || 80;
+      computedStatus = m.sleepLogged === 0 ? 'yellow' : (m.sleepPct >= tgt ? 'green' : m.sleepPct >= 50 ? 'yellow' : 'red');
+      barCls = computedStatus === 'green' ? 'ok' : computedStatus === 'yellow' ? 'warn' : 'err';
+      summaryHtml = `<span class="muted">${m.sleepHitsWeek} of 5 nights on time · Wind-down ${esc(windDown)}</span>`;
+    } else if (g.metric?.type === 'counter' || g.id === 'youtube') {
+      const target = g.metric?.target || 12;
+      const doneCount = doneSteps.length;
+      pct = Math.min(100, Math.round((doneCount / target) * 100));
+      summaryHtml = `<span class="muted">${doneCount} / ${target} ${esc(g.metric?.unit || 'milestones')}</span>`;
+    } else {
+      pct = steps.length ? Math.round((doneSteps.length / steps.length) * 100) : 0;
+      barCls = 'ok';
+      summaryHtml = `<span class="muted">${doneSteps.length} / ${steps.length || 0} steps completed</span>`;
+    }
 
-      <div class="divider-top" style="display:flex;flex-direction:column;gap:8px;">
-        <div class="text-xs" style="font-weight:700;">Next Week's Top 3 (Calendarized)</div>
-        <input class="input" name="top0" value="${esc(rev.top3?.[0] || '')}" placeholder="1. Highest-leverage move..." />
-        <input class="input" name="top1" value="${esc(rev.top3?.[1] || '')}" placeholder="2. Second priority..." />
-        <input class="input" name="top2" value="${esc(rev.top3?.[2] || '')}" placeholder="3. Third priority..." />
-      </div>
+    const st = statusBadge(g.status || computedStatus);
 
-      <button type="submit" class="btn ${ui.reviewSaved ? 'btn-ok' : 'btn-primary'} btn-full">
-        ${ui.reviewSaved ? `${esc(wk)} Review Saved` : `Save ${esc(wk)} Review`}
-      </button>
-    </form>
-
-    ${pastKeys.length ? `
+    return `
       <section class="card">
-        <h2>Past Weekly Reviews (${pastKeys.length})</h2>
-        <div>
-          ${pastKeys.slice(0, 8).map((k) => {
-            const pr = data.weeklyReviews[k];
-            return `
-              <details class="list-row" style="display:block;">
-                <summary>
-                  <span>${esc(k)} · Joy ${pr.joy ?? '—'}/10</span>
-                  <span aria-hidden="true">${ICONS.chev}</span>
-                </summary>
-                <div class="text-xs muted" style="display:flex;flex-direction:column;gap:4px;padding-bottom:6px;">
-                  ${(pr.wins || []).filter(Boolean).map((w, i) => `<p><strong>Win ${i + 1}:</strong> ${esc(w)}</p>`).join('')}
-                  ${pr.improvement ? `<p><strong>Fix:</strong> ${esc(pr.improvement)}</p>` : ''}
-                </div>
-              </details>
-            `;
-          }).join('')}
+        <div class="row-between" style="align-items:flex-start;">
+          <div style="min-width:0;">
+            <h2>${esc(g.title)}</h2>
+            ${g.why ? `<p class="text-xs muted" style="margin-top:2px;">${esc(g.why)}</p>` : ''}
+          </div>
+          <div class="row-gap" style="flex-shrink:0;">
+            <span class="pill ${st.cls}"><span class="dot" style="background:${st.dot};"></span>${st.label}</span>
+            <button type="button" class="btn-ghost" data-edit-goal="${esc(g.id)}" aria-label="Edit ${esc(g.title)}">Edit</button>
+          </div>
         </div>
-      </section>
-    ` : ''}
-  `;
-}
 
-// ---------- TAB 5: AI COACH (INSIGHTS + 1-TAP ACTION CARDS + NL LOGGER / BRAIN DUMP) ----------
-function renderCoach() {
-  const aiReady = isAIConfigured() && navigator.onLine;
-  const ins = coachLocal.cachedInsight;
-  const dirtySince = Boolean(!ins || (data.updatedAt && coachLocal.insightDataAt && data.updatedAt > coachLocal.insightDataAt));
-  const wk = isoWeekKey();
-  const pinned = Boolean(data.weeklyReviews?.[wk]?.coachSummary && ins && data.weeklyReviews[wk].coachSummary.includes((ins.bullets?.[0] || '').slice(0, 24)));
+        <div class="bar-track"><div class="bar-fill ${barCls}" style="width:${Math.max(4, pct)}%;"></div></div>
 
-  return `
-    ${renderSeasonStrip()}
-
-    <!-- 1. Cached Execution Insights + Superfocus-Style 1-Tap Action Recommendations -->
-    <section class="card">
-      <div class="row-between" style="align-items:flex-start;">
-        <div>
-          <h2>Execution Diagnosis</h2>
-          <p class="text-xs muted tabular" style="margin-top:2px;">
-            ${ins ? `Updated ${new Date(ins.generatedAt).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : 'No insight cached yet'}
-          </p>
+        <div class="row-between text-xs tabular">
+          ${summaryHtml}
+          <button type="button" class="btn-ghost" data-add-step="${esc(g.id)}">+ Add Step</button>
         </div>
-        <button type="button" class="btn btn-sm ${dirtySince && aiReady ? 'btn-soft' : ''}" data-act="refresh-insights" ${!aiReady || ui.coachBusy ? 'disabled' : ''}>
-          <span aria-hidden="true">${ICONS.refresh}</span>
-          <span>${ui.coachBusy ? 'Thinking…' : 'Refresh'}</span>
-        </button>
-      </div>
 
-      ${!navigator.onLine ? `
-        <p class="text-xs" style="color:var(--warn);">Offline — showing cached summary. Copy Context works anytime.</p>
-      ` : !isAIConfigured() ? `
-        <div class="row-between text-xs" style="padding:8px 10px;border-radius:10px;background:var(--warn-soft);color:var(--warn);">
-          <span>Add an OpenRouter, Gemini, or Groq key for live Coach.</span>
-          <button type="button" class="btn btn-sm" style="min-block-size:32px;" data-act="open-ai-settings">Setup</button>
-        </div>
-      ` : dirtySince && ins ? `
-        <p class="text-xs" style="color:var(--warn);">New logs recorded since last summary — tap Refresh when ready.</p>
-      ` : ''}
-
-      ${ins ? `
-        <ul style="margin:0;padding-left:16px;display:flex;flex-direction:column;gap:7px;" class="text-xs">
-          ${(ins.bullets || []).map((b) => `<li>${esc(b)}</li>`).join('')}
-        </ul>
-
-        ${(ins.recommendations || []).length ? `
-          <div class="divider-top" style="display:flex;flex-direction:column;gap:10px;">
-            ${ins.recommendations.map((rec) => `
-              <div style="display:flex;flex-direction:column;gap:6px;">
-                <div class="text-xs" style="font-weight:700;">${esc(rec.title)}</div>
-                <p class="text-xs muted">${esc(rec.detail)}</p>
-                <div class="row-gap">
-                  ${rec.actions?.length ? `
-                    <button type="button" class="btn btn-sm ${rec.applied ? 'btn-ok' : 'btn-primary'}" data-apply-rec="${esc(rec.id)}" ${rec.applied ? 'disabled' : ''}>
-                      ${rec.applied ? 'Applied' : 'Apply Fix'}
-                    </button>
-                  ` : ''}
-                  <button type="button" class="btn btn-sm" data-discuss-rec="${esc(rec.title)}">Discuss</button>
-                </div>
+        ${openSteps.length ? `
+          <div class="pane-stack" style="gap:6px;">
+            ${openSteps.map((s) => `
+              <div class="step-row">
+                <button type="button" class="step-check-btn" data-toggle-step="${esc(g.id)}|${esc(s.id)}" aria-label="Mark ${esc(s.title)} done">
+                  <span class="step-circle" aria-hidden="true"></span>
+                  <span style="min-width:0;">
+                    <span>${esc(s.title)}</span>
+                    ${s.targetWhen ? `<span class="text-xs muted"> · ${esc(s.targetWhen)}</span>` : ''}
+                  </span>
+                </button>
+                <button type="button" class="pin-today-btn" data-pin-today="${esc(s.title)}" title="Set as Today's #1 Personal Focus">→ Today</button>
               </div>
             `).join('')}
           </div>
         ` : ''}
-      ` : `
-        <p class="text-xs muted">Tap <strong>Refresh</strong> once your AI key is connected (or use <strong>Copy Context + Prompt</strong> below to run a blunt audit in any AI app for free).</p>
-      `}
 
-      <div class="divider-top row-between">
-        <button type="button" class="btn btn-sm" data-act="copy-prompt">
-          <span aria-hidden="true">${ICONS.copy}</span><span>Copy Context + Prompt</span>
-        </button>
-        ${ins ? `
-          <button type="button" class="btn btn-sm ${pinned ? 'btn-ok' : ''}" data-act="pin-insight">
-            ${pinned ? 'Pinned to Review' : 'Pin to Review'}
-          </button>
-        ` : ''}
-      </div>
-      ${ui.coachToast ? `<p class="toast">${esc(ui.coachToast)}</p>` : ''}
-    </section>
-
-    <!-- 2. Coach Chat / Brain-Dump / Natural-Language Logger -->
-    <section class="card">
-      <div class="row-between">
-        <div>
-          <h2>Coach Chat &amp; NL Logger</h2>
-          <p class="text-xs muted">Use phone keyboard mic to dictate · local history</p>
-        </div>
-        <button type="button" class="btn btn-sm" data-act="new-chat">New Chat</button>
-      </div>
-
-      <div style="display:flex;flex-direction:column;gap:10px;">
-        ${(coachLocal.messages || []).map((msg) => `
-          <div style="display:flex;flex-direction:column;gap:6px;">
-            <div class="chat-bubble ${msg.role === 'user' ? 'user' : ''}">
-              <strong>${msg.role === 'user' ? 'You:' : 'Coach:'}</strong> ${esc(msg.text)}
-            </div>
-            ${msg.actions && msg.actions.length ? `
-              <div class="diff-box">
-                <div class="row-between text-xs">
-                  <strong>Proposed Changes (${msg.actions.filter((a) => a.checked).length})</strong>
-                  <span style="color:${msg.applied ? 'var(--ok)' : 'var(--muted)'};">${msg.applied ? 'Applied' : 'Confirm before saving'}</span>
-                </div>
-                <div>
-                  ${msg.actions.map((a) => `
-                    <label class="diff-item">
-                      <input type="checkbox" data-act-msg="${esc(msg.id)}" data-act-id="${esc(a.id)}" ${a.checked ? 'checked' : ''} ${msg.applied ? 'disabled' : ''} />
-                      <span style="${!a.checked ? 'text-decoration:line-through;opacity:0.55;' : ''}">${esc(a.label)}</span>
-                    </label>
-                  `).join('')}
-                </div>
-                ${!msg.applied ? `
-                  <button type="button" class="btn btn-primary btn-full" data-apply-msg="${esc(msg.id)}">Apply Selected</button>
-                ` : ''}
+        ${doneSteps.length ? `
+          <div>
+            <button type="button" class="btn-ghost" style="padding-left:0;color:var(--muted);" data-toggle-completed="${esc(g.id)}">
+              Completed (${doneSteps.length}) ${showCompleted ? '▴' : '▾'}
+            </button>
+            ${showCompleted ? `
+              <div class="completed-list">
+                ${doneSteps.map((s) => `
+                  <div class="completed-row">
+                    <button type="button" class="step-check-btn" style="color:var(--muted);text-decoration:line-through;font-size:0.75rem;" data-toggle-step="${esc(g.id)}|${esc(s.id)}" aria-label="Uncheck ${esc(s.title)}">
+                      <span>✓ ${esc(s.title)}</span>
+                    </button>
+                    <span class="tabular" style="flex-shrink:0;">${esc(fmtCompletedDate(s.completedAt))}</span>
+                  </div>
+                `).join('')}
               </div>
             ` : ''}
           </div>
-        `).join('')}
+        ` : ''}
+      </section>
+    `;
+  }).join('');
+
+  return `
+    <!-- 1. Q1 Compass + Mini 4-Tile Scorecard -->
+    <section class="card">
+      <div class="row-between">
+        <div>
+          <h2>${esc(data.profile?.quarter || '2027-Q1')} Compass</h2>
+          <p class="text-xs muted tabular">Day ${qp.dayNum} of ${qp.totalDays} · ${qp.daysLeft} days left</p>
+        </div>
+        <span class="pill ${overall.cls}"><span class="dot" style="background:${overall.dot};"></span>${overall.label}</span>
       </div>
 
-      <form id="coach-chat-form" class="divider-top row-gap">
-        <input id="coach-chat-input" class="input" type="text" aria-label="Message Coach or dictate log"
-          placeholder="${aiReady ? 'Dictate log, brain dump, or edit...' : 'Add AI key in Settings to chat'}"
-          ${!aiReady || ui.coachBusy ? 'disabled' : ''} />
-        <button type="submit" class="btn btn-primary" ${!aiReady || ui.coachBusy ? 'disabled' : ''}>
-          ${ui.coachBusy ? '…' : 'Send'}
+      ${renderCompassSVG(qp, m)}
+
+      <div class="tile-grid-2">
+        <div class="kpi-tile">
+          <div class="kpi-tile-label">Weight</div>
+          <div class="kpi-tile-val">${m.latestWeight.toFixed(1)} kg</div>
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.max(5, m.weightPct)}%;"></div></div>
+          <div class="kpi-tile-sub">Goal: ${m.targetWeight.toFixed(0)} kg</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-tile-label">Workouts</div>
+          <div class="kpi-tile-val">${m.workoutsWeek} / ${m.wkTarget}</div>
+          <div class="bar-track"><div class="bar-fill ok" style="width:${Math.max(5, Math.min(100, Math.round((m.workoutsWeek / m.wkTarget) * 100)))}%;"></div></div>
+          <div class="kpi-tile-sub">This week</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-tile-label">Sleep ≤${esc(cutoff)}</div>
+          <div class="kpi-tile-val">${m.sleepHitsWeek} / 5</div>
+          <div class="bar-track"><div class="bar-fill ${m.sleepHitsWeek >= 4 ? 'ok' : 'warn'}" style="width:${Math.max(5, Math.min(100, m.sleepHitsWeek * 20))}%;"></div></div>
+          <div class="kpi-tile-sub">Target: ${data.profile?.sleepTargetPct || 80}%</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-tile-label">YouTube</div>
+          <div class="kpi-tile-val">${m.ytCompleted} / ${m.ytTarget}</div>
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.max(5, Math.min(100, Math.round((m.ytCompleted / m.ytTarget) * 100)))}%;"></div></div>
+          <div class="kpi-tile-sub">Episodes Q1</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Proactive Recommendation Card -->
+    ${showRec ? `
+      <section class="card card-rec ${rec.tone === 'accent' ? 'accent' : ''}">
+        <div class="row-between">
+          <span class="section-eyebrow" style="color:${rec.tone === 'accent' ? 'var(--accent-fg)' : 'var(--warn)'};">Recommendation</span>
+          <span class="text-xs muted">${esc(rec.tag)}</span>
+        </div>
+        <p class="text-xs" style="line-height:1.45;">${esc(rec.text)}</p>
+        <div class="grid-2">
+          <button type="button" class="btn btn-sm btn-pill btn-primary" data-apply-rec="${esc(rec.id)}">${esc(rec.applyLabel)}</button>
+          <button type="button" class="btn btn-sm btn-pill" data-chat-rec="${esc(rec.text)}">Chat with Coach</button>
+        </div>
+      </section>
+    ` : ''}
+
+    <!-- 3. Personal Goals -->
+    <div class="row-between" style="padding: 2px 2px 0;">
+      <span class="section-eyebrow">Personal Goals</span>
+      <button type="button" class="btn-ghost" id="btn-add-goal">+ Add Goal</button>
+    </div>
+
+    ${goalCards}
+  `;
+}
+
+// ---------- TAB 2: TODAY ----------
+function renderToday() {
+  const days7 = getRecentDateKeys(7);
+  if (!days7.includes(ui.selectedDate)) ui.selectedDate = dateKey();
+
+  const log = ensureDayLog(data, ui.selectedDate);
+  const activeHabits = (data.habitDefs || []).filter((h) => h.active !== false);
+  const doneCount = activeHabits.filter((h) => isHabitDone(log, h.id)).length;
+  const totalCount = activeHabits.length;
+  const habitPct = totalCount ? Math.round((doneCount / totalCount) * 100) : 0;
+
+  const stepsVal = Number(log.steps) || 0;
+  const workoutText = getWorkoutLabel(log);
+  const weightVal = typeof log.weightKg === 'number' && log.weightKg > 20 ? log.weightKg : getLatestKnownWeight(data);
+  const sleepText = log.sleepHours ? `${Number(log.sleepHours).toFixed(1)}h sleep` : '';
+  const windDown = data.profile?.windDownTime || '22:15';
+  const cutoff = data.profile?.bedtimeCutoff || '22:45';
+
+  const groups = ['Morning', 'Anytime', 'Evening'];
+
+  return `
+    <!-- 1. 7-Day Horizontal Date Strip -->
+    <div class="date-strip" role="group" aria-label="Last 7 days">
+      ${days7.map((dk) => {
+        const dt = parseDateKey(dk);
+        const dow = ['S', 'M', 'T', 'W', 'T', 'F', 'S'][dt.getDay()];
+        const dayLog = data.dailyLogs?.[dk];
+        const hasAny = Boolean(dayLog && ((dayLog.steps || 0) > 0 || activeHabits.some((h) => isHabitDone(dayLog, h.id))));
+        const active = dk === ui.selectedDate;
+        return `
+          <button type="button" class="day-pill ${active ? 'active' : ''}" data-select-date="${dk}" aria-pressed="${active}">
+            <span class="day-pill-dow">${dow}</span>
+            <span>${dt.getDate()}</span>
+            <span class="day-pill-dot ${hasAny ? 'has-data' : ''}" aria-hidden="true"></span>
+          </button>
+        `;
+      }).join('')}
+    </div>
+
+    <!-- 2. Compact 1-Line Activity Strip -->
+    <div class="activity-strip">
+      <span><strong>${stepsVal ? stepsVal.toLocaleString() : '0'}</strong> <span class="muted">steps</span></span>
+      <span class="activity-sep" aria-hidden="true">|</span>
+      <span><strong>${esc(workoutText === 'None' ? 'No workout' : workoutText)}</strong></span>
+      <span class="activity-sep" aria-hidden="true">|</span>
+      <button type="button" class="weight-inline-btn" id="edit-weight-btn" title="Tap to adjust weight">${weightVal.toFixed(1)} kg</button>
+      ${sleepText ? `<span class="activity-sep" aria-hidden="true">|</span><span>${esc(sleepText)}</span>` : ''}
+    </div>
+
+    <!-- 3. Editable Personal Focus -->
+    <section class="card">
+      <div class="row-between">
+        <label for="today-focus-input" style="font-size:0.875rem;font-weight:700;">
+          ${ui.selectedDate === dateKey() ? "Today's #1 Personal Focus" : `${fmtShortDate(ui.selectedDate)} Focus`}
+        </label>
+        <button type="button" id="toggle-focus-done" class="btn btn-sm btn-pill ${log.focusDone ? 'btn-ok' : ''}" aria-pressed="${Boolean(log.focusDone)}">
+          ${log.focusDone ? '✓ Done' : 'Mark Done'}
         </button>
-      </form>
+      </div>
+      <input id="today-focus-input" class="input" type="text"
+        placeholder="e.g. Record YouTube VO, 30m walk, guitar..."
+        value="${esc(log.adventure || '')}" />
+    </section>
+
+    <!-- 4. ONE Unified Daily Habits Card -->
+    <section class="card">
+      <div class="row-between">
+        <div>
+          <h2>Daily Habits</h2>
+          <p class="text-xs muted tabular">${doneCount} of ${totalCount} completed</p>
+        </div>
+        <button type="button" class="btn-ghost" id="btn-manage-habits">+ Add Habit</button>
+      </div>
+
+      <div class="bar-track"><div class="bar-fill ok" style="width:${Math.max(4, habitPct)}%;"></div></div>
+
+      <div class="pane-stack" style="gap:12px;">
+        ${groups.map((grp) => {
+          const items = activeHabits.filter((h) => (h.group || 'Anytime') === grp);
+          if (!items.length) return '';
+          return `
+            <div class="pane-stack" style="gap:6px;">
+              <div class="section-eyebrow">${grp}</div>
+              ${items.map((h) => {
+                const done = isHabitDone(log, h.id);
+                let label = h.label;
+                if (h.id === 'workout' && workoutText !== 'None') label = `Workout (${workoutText})`;
+                if (h.id === 'audioChores') label = `Audio Chores (${windDown})`;
+                if (h.id === 'bedOnTime') {
+                  label = log.sleepBedtime ? `In Bed by ${cutoff} (${log.sleepBedtime})` : `In Bed by ${cutoff}`;
+                }
+                return `
+                  <button type="button" class="habit-row ${done ? 'checked' : ''}" data-toggle-habit="${esc(h.id)}" aria-pressed="${done}">
+                    <span>${esc(label)}</span>
+                    <span aria-hidden="true">${done ? ICONS.check : '○'}</span>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          `;
+        }).join('')}
+      </div>
     </section>
   `;
 }
 
-// ---------- Main Render ----------
-function render() {
-  document.getElementById('header-date').textContent = fmtHeaderDate();
-  const main = document.getElementById('app-main');
-  const views = { today: renderToday, focus: renderFocus, plan: renderPlan, review: renderReview, coach: renderCoach };
-  main.innerHTML = (views[ui.tab] || renderToday)();
+// ---------- TAB 3: COACH (Decluttered) ----------
+function renderCoach() {
+  const aiReady = isAIConfigured();
+  const todayLog = ensureDayLog(data, dateKey());
+  const m = computeMetrics(data);
+  const steps = Number(todayLog.steps) || 0;
+  const wk = getWorkoutLabel(todayLog);
+  const pulseText = `${steps ? steps.toLocaleString() + ' steps' : '0 steps'}${wk !== 'None' ? ', ' + wk : ''}, ${m.latestWeight.toFixed(1)} kg, and ${m.habitsDoneToday}/${m.activeHabitCount} habits done today. Dictate an update or tap a quick review below.`;
 
-  document.querySelectorAll('.nav-btn').forEach((btn) => {
+  return `
+    <div class="coach-wrap">
+      <div class="chat-stream">
+        <!-- Automatic Daily Pulse -->
+        <div class="chat-bubble coach">
+          <div class="text-xs" style="font-weight:700;color:var(--accent-fg);margin-bottom:4px;">Daily Pulse · ${esc(fmtShortDate(dateKey()))}</div>
+          <p>${esc(pulseText)}</p>
+        </div>
+
+        ${(coachLocal.messages || []).map((msg) => `
+          <div class="chat-bubble ${msg.role === 'user' ? 'user' : 'coach'}">
+            <p style="white-space:pre-wrap;">${esc(msg.text)}</p>
+            ${msg.actions && msg.actions.length ? `
+              <div class="diff-box">
+                <div class="row-between text-xs">
+                  <strong>Proposed Updates</strong>
+                  <span style="color:var(--accent-fg);font-weight:600;">${msg.actions.length} change${msg.actions.length > 1 ? 's' : ''}</span>
+                </div>
+                ${msg.actions.map((a) => `
+                  <label class="diff-item">
+                    <input type="checkbox" data-act-msg="${esc(msg.id)}" data-act-id="${esc(a.id)}" ${a.checked ? 'checked' : ''} ${msg.status !== 'pending' ? 'disabled' : ''} />
+                    <span>${esc(a.label)}</span>
+                  </label>
+                `).join('')}
+                ${msg.status === 'pending' ? `
+                  <div class="grid-2" style="margin-top:2px;">
+                    <button type="button" class="btn btn-sm btn-pill btn-primary" data-accept-msg="${esc(msg.id)}">Accept</button>
+                    <button type="button" class="btn btn-sm btn-pill" data-reject-msg="${esc(msg.id)}">Reject</button>
+                  </div>
+                ` : `
+                  <div class="text-xs" style="font-weight:600;color:${msg.status === 'accepted' ? 'var(--ok)' : 'var(--muted)'};">
+                    ${msg.status === 'accepted' ? '✓ Accepted & synced' : '× Rejected — no changes made'}
+                  </div>
+                `}
+              </div>
+            ` : ''}
+          </div>
+        `).join('')}
+
+        ${!aiReady ? `
+          <div class="chat-bubble coach">
+            <p class="text-xs muted">Add your free Google Gemini key in Settings (⚙ → AI Coach → default <strong>gemini-helium</strong>) to chat live, or copy your live context below.</p>
+            <div class="row-gap" style="margin-top:8px;">
+              <button type="button" class="btn btn-sm btn-pill btn-primary" id="coach-open-ai-settings">Configure Gemini</button>
+              <button type="button" class="btn btn-sm btn-pill" id="coach-copy-prompt">${ICONS.copy}<span>Copy Context</span></button>
+            </div>
+          </div>
+        ` : ''}
+      </div>
+
+      <!-- Lightweight Review Chips + Voice/Text Composer -->
+      <div class="coach-composer-dock">
+        <div class="chip-row">
+          <button type="button" class="chip" data-quick-review="weekly">Weekly Review</button>
+          <button type="button" class="chip" data-quick-review="monthly">Monthly Review</button>
+          <button type="button" class="chip" data-quick-review="quarterly">Q1 → Q2 Rollover</button>
+        </div>
+        <form id="coach-form" class="composer-row">
+          <button type="button" id="coach-mic-btn" class="mic-btn ${ui.listening ? 'listening' : ''}" aria-label="Voice input" title="Dictate update">
+            ${ICONS.mic}
+          </button>
+          <input id="coach-input" class="input input-pill" type="text"
+            placeholder="${ui.coachBusy ? 'Thinking…' : 'Ask Coach or dictate an update...'}"
+            ${ui.coachBusy ? 'disabled' : ''} />
+          <button type="submit" class="btn btn-sm btn-pill btn-primary" ${ui.coachBusy ? 'disabled' : ''}>Send</button>
+        </form>
+      </div>
+    </div>
+  `;
+}
+
+// ---------- Render Shell ----------
+function render() {
+  const headerDate = document.getElementById('header-date');
+  if (headerDate) headerDate.textContent = fmtHeaderMeta();
+
+  const tabTitles = { goals: 'Goals', today: 'Today', coach: 'Coach' };
+  document.title = `${tabTitles[ui.tab] || 'Goals'} | Superfocus`;
+
+  const main = document.getElementById('app-main');
+  if (ui.tab === 'goals') main.innerHTML = renderGoals();
+  else if (ui.tab === 'today') main.innerHTML = renderToday();
+  else main.innerHTML = renderCoach();
+
+  document.querySelectorAll('.nav-pill-btn').forEach((btn) => {
     if (btn.dataset.tab === ui.tab) btn.setAttribute('aria-current', 'page');
     else btn.removeAttribute('aria-current');
   });
@@ -935,738 +682,694 @@ function render() {
   bindMainEvents();
 }
 
-// ---------- Timer Engine ----------
-function setTimer(mins, tag, autoStart = false) {
-  clearInterval(ui.timer.intervalId);
-  ui.timer.mode = mins;
-  ui.timer.tag = tag;
-  ui.timer.secondsLeft = mins * 60;
-  ui.timer.running = false;
-  if (autoStart) toggleTimer();
-}
-
-function toggleTimer() {
-  if (ui.timer.running) {
-    clearInterval(ui.timer.intervalId);
-    ui.timer.running = false;
-  } else {
-    ui.timer.running = true;
-    ui.timer.intervalId = setInterval(async () => {
-      if (ui.timer.secondsLeft > 0) {
-        ui.timer.secondsLeft -= 1;
-        const el = document.getElementById('timer-readout');
-        if (el) el.textContent = fmtMMSS(ui.timer.secondsLeft);
-      } else {
-        clearInterval(ui.timer.intervalId);
-        ui.timer.running = false;
-        const log = ensureTodayLog(data);
-        if (ui.timer.tag === 'wmq') log.deepThink = true;
-        if (ui.timer.tag === 'youtube') log.ytMins = (Number(log.ytMins) || 0) + ui.timer.mode;
-        log.updatedAt = new Date().toISOString();
-        await persistLocal(true);
-        render();
-      }
-    }, 1000);
-  }
-}
-
-// ---------- Main View Event Wiring ----------
+// ---------- Main Events ----------
 function bindMainEvents() {
   const root = document.getElementById('app-main');
 
-  // Today events
-  const adv = root.querySelector('#today-adventure');
-  if (adv) {
-    adv.addEventListener('change', async () => {
-      const log = ensureTodayLog(data);
-      log.adventure = adv.value.trim();
-      log.updatedAt = new Date().toISOString();
-      await persistLocal(true);
-    });
-  }
+  // Goals events
+  const addGoalBtn = root.querySelector('#btn-add-goal');
+  if (addGoalBtn) addGoalBtn.addEventListener('click', () => openGoalDialog(null));
 
-  root.querySelectorAll('[data-act="launch-timer"]').forEach((btn) => {
+  root.querySelectorAll('[data-edit-goal]').forEach((btn) => {
+    btn.addEventListener('click', () => openGoalDialog(btn.dataset.editGoal));
+  });
+
+  root.querySelectorAll('[data-add-step]').forEach((btn) => {
+    btn.addEventListener('click', () => openStepDialog(btn.dataset.addStep));
+  });
+
+  root.querySelectorAll('[data-toggle-step]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const [gid, sid] = btn.dataset.toggleStep.split('|');
+      const g = (data.goals || []).find((x) => x.id === gid);
+      const s = g?.steps?.find((x) => x.id === sid);
+      if (!s) return;
+      s.done = !s.done;
+      s.completedAt = s.done ? new Date().toISOString() : null;
+      await persistLocal(true);
+      render();
+    });
+  });
+
+  root.querySelectorAll('[data-toggle-completed]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      setTimer(parseInt(btn.dataset.mins, 10), 'wmq', true);
-      ui.tab = 'focus';
+      const gid = btn.dataset.toggleCompleted;
+      ui.expandedCompleted[gid] = !ui.expandedCompleted[gid];
       render();
     });
   });
 
-  root.querySelectorAll('[data-toggle-habit]').forEach((btn) => {
+  root.querySelectorAll('[data-pin-today]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const k = btn.dataset.toggleHabit;
-      const log = ensureTodayLog(data);
-      log[k] = !log[k];
-      if (k === 'bedOnTime' && log.bedOnTime) log.sleepExcuse = '';
+      const log = ensureDayLog(data, dateKey());
+      log.adventure = btn.dataset.pinToday;
+      log.focusDone = false;
       log.updatedAt = new Date().toISOString();
+      ui.selectedDate = dateKey();
+      ui.tab = 'today';
       await persistLocal(true);
       render();
     });
   });
-
-  root.querySelectorAll('[data-sleep-excuse]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const log = ensureTodayLog(data);
-      log.sleepExcuse = log.sleepExcuse === btn.dataset.sleepExcuse ? '' : btn.dataset.sleepExcuse;
-      log.updatedAt = new Date().toISOString();
-      await persistLocal(true);
-      render();
-    });
-  });
-
-  const cycW = root.querySelector('[data-act="cycle-workout"]');
-  if (cycW) {
-    cycW.addEventListener('touchstart', (e) => { e.preventDefault(); cycW.click(); }, { passive: false });
-    cycW.addEventListener('click', async () => {
-      const log = ensureTodayLog(data);
-      const next = WORKOUT_CYCLE[(WORKOUT_CYCLE.indexOf(log.workout) + 1) % WORKOUT_CYCLE.length];
-      log.workout = next;
-      log.updatedAt = new Date().toISOString();
-      await persistLocal(true);
-      render();
-    });
-  }
-
-  root.querySelectorAll('[data-step-weight]').forEach((btn) => {
-    // iOS double-tap callout guard (offline-first-pwa rule)
-    btn.addEventListener('touchstart', (e) => { e.preventDefault(); btn.click(); }, { passive: false });
-    btn.addEventListener('click', async () => {
-      const log = ensureTodayLog(data);
-      const delta = parseFloat(btn.dataset.stepWeight);
-      log.weightKg = Math.max(30, Math.round((Number(log.weightKg) + delta) * 10) / 10);
-      log.updatedAt = new Date().toISOString();
-      await persistLocal(true);
-      render();
-    });
-  });
-
-  // Focus events
-  root.querySelectorAll('[data-timer-tag]').forEach((btn) => {
-    btn.addEventListener('click', () => { ui.timer.tag = btn.dataset.timerTag; render(); });
-  });
-  root.querySelectorAll('[data-timer-preset]').forEach((btn) => {
-    btn.addEventListener('click', () => { setTimer(parseInt(btn.dataset.timerPreset, 10), ui.timer.tag, false); render(); });
-  });
-  const tToggle = root.querySelector('[data-act="timer-toggle"]');
-  if (tToggle) tToggle.addEventListener('click', () => { toggleTimer(); render(); });
-  const tReset = root.querySelector('[data-act="timer-reset"]');
-  if (tReset) tReset.addEventListener('click', () => { setTimer(ui.timer.mode, ui.timer.tag, false); render(); });
-
-  root.querySelectorAll('[data-log-yt]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const log = ensureTodayLog(data);
-      log.ytMins = Math.max(0, (Number(log.ytMins) || 0) + parseInt(btn.dataset.logYt, 10));
-      log.updatedAt = new Date().toISOString();
-      await persistLocal(true);
-      render();
-    });
-  });
-
-  root.querySelectorAll('[data-inline-bucket]').forEach((btn) => {
-    btn.addEventListener('click', () => { ui.inlineBucket = btn.dataset.inlineBucket; render(); });
-  });
-
-  const inlineForm = root.querySelector('#inline-capture-form');
-  if (inlineForm) {
-    inlineForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const inp = root.querySelector('#inline-capture-input');
-      const text = inp.value.trim();
-      if (!text) return;
-      const now = new Date().toISOString();
-      data.inbox.unshift({ id: 'cap_' + Date.now(), text, bucket: ui.inlineBucket, done: false, createdAt: now, updatedAt: now });
-      await persistLocal(true);
-      render();
-    });
-  }
-
-  root.querySelectorAll('[data-toggle-inbox]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const item = (data.inbox || []).find((i) => i.id === btn.dataset.toggleInbox);
-      if (!item) return;
-      item.done = !item.done;
-      item.updatedAt = new Date().toISOString();
-      await persistLocal(true);
-      render();
-    });
-  });
-
-  root.querySelectorAll('[data-del-inbox]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      data.inbox = (data.inbox || []).filter((i) => i.id !== btn.dataset.delInbox);
-      await persistLocal(true);
-      render();
-    });
-  });
-
-  // Plan events (Direct In-App Editing)
-  root.querySelectorAll('[data-plan-seg]').forEach((btn) => {
-    btn.addEventListener('click', () => { ui.planSeg = btn.dataset.planSeg; render(); });
-  });
-  root.querySelectorAll('[data-cycle-quest]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const q = (data.quests || []).find((x) => x.id === btn.dataset.cycleQuest);
-      if (!q) return;
-      q.status = nextStatus(q.status);
-      await persistLocal(true);
-      render();
-    });
-  });
-  root.querySelectorAll('[data-edit-quest]').forEach((btn) => {
-    btn.addEventListener('click', () => openQuestDialog(btn.dataset.editQuest));
-  });
-  const nqBtn = root.querySelector('[data-act="new-quest"]');
-  if (nqBtn) nqBtn.addEventListener('click', () => openQuestDialog(null));
-  const openQuarterBtn = root.querySelector('[data-act="open-new-quarter"]');
-  if (openQuarterBtn) openQuarterBtn.addEventListener('click', openQuarterDialog);
-
-  const toggleMaint = root.querySelector('[data-act="toggle-edit-maint"]');
-  if (toggleMaint) toggleMaint.addEventListener('click', () => { ui.editingMaint = !ui.editingMaint; render(); });
-  root.querySelectorAll('[data-del-maint]').forEach((el) => {
-    el.addEventListener('click', async () => {
-      data.maintenance.splice(parseInt(el.dataset.delMaint, 10), 1);
-      await persistLocal(true);
-      render();
-    });
-  });
-  const addMaintForm = root.querySelector('#add-maint-form');
-  if (addMaintForm) {
-    addMaintForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const inp = root.querySelector('#add-maint-input');
-      const v = inp.value.trim();
-      if (!v) return;
-      data.maintenance.push(v);
-      await persistLocal(true);
-      render();
-    });
-  }
-
-  const toggleBudget = root.querySelector('[data-act="toggle-edit-budget"]');
-  if (toggleBudget) toggleBudget.addEventListener('click', () => { ui.editingBudget = !ui.editingBudget; render(); });
-  root.querySelectorAll('[data-budget-id]').forEach((inp) => {
-    inp.addEventListener('change', async () => {
-      const b = (data.budget || []).find((x) => x.id === inp.dataset.budgetId);
-      if (!b) return;
-      b.hours = Math.max(0, parseFloat(inp.value) || 0);
-      await persistLocal(true);
-      render();
-    });
-  });
-
-  root.querySelectorAll('[data-select-day]').forEach((btn) => {
-    btn.addEventListener('click', () => { ui.selectedDay = btn.dataset.selectDay; render(); });
-  });
-  const toggleDay = root.querySelector('[data-act="toggle-edit-day"]');
-  if (toggleDay) toggleDay.addEventListener('click', () => { ui.editingDay = !ui.editingDay; render(); });
-
-  root.querySelectorAll('[data-blk-id]').forEach((inp) => {
-    inp.addEventListener('change', async () => {
-      const blk = (data.blueprint?.[ui.selectedDay] || []).find((x) => x.id === inp.dataset.blkId);
-      if (!blk) return;
-      blk[inp.dataset.blkField] = inp.value.trim();
-      await persistLocal(true);
-    });
-  });
-  root.querySelectorAll('[data-del-blk]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      data.blueprint[ui.selectedDay] = (data.blueprint[ui.selectedDay] || []).filter((x) => x.id !== btn.dataset.delBlk);
-      await persistLocal(true);
-      render();
-    });
-  });
-  const addBlk = root.querySelector('[data-act="add-day-block"]');
-  if (addBlk) {
-    addBlk.addEventListener('click', async () => {
-      if (!data.blueprint[ui.selectedDay]) data.blueprint[ui.selectedDay] = [];
-      data.blueprint[ui.selectedDay].push({ id: 'b_' + Date.now(), time: '18:00–19:00', label: 'New block', tag: 'Focus' });
-      await persistLocal(true);
-      render();
-    });
-  }
-
-  // Review events
-  const revForm = root.querySelector('#review-form');
-  if (revForm) {
-    const joyInp = revForm.querySelector('#rev-joy');
-    const joyVal = revForm.querySelector('#rev-joy-val');
-    if (joyInp && joyVal) {
-      joyInp.addEventListener('input', () => { joyVal.textContent = `${joyInp.value} / 10`; ui.reviewSaved = false; });
-    }
-    revForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const fd = new FormData(revForm);
-      const wk = isoWeekKey();
-      const prev = data.weeklyReviews?.[wk] || {};
-      data.weeklyReviews[wk] = {
-        ...prev,
-        wins: [String(fd.get('win0') || '').trim(), String(fd.get('win1') || '').trim()],
-        improvement: String(fd.get('improvement') || '').trim(),
-        statuses: Object.fromEntries((data.quests || []).map((q) => [q.id, q.status])),
-        joy: parseInt(fd.get('joy'), 10) || 7,
-        top3: [String(fd.get('top0') || '').trim(), String(fd.get('top1') || '').trim(), String(fd.get('top2') || '').trim()],
-        updatedAt: new Date().toISOString()
-      };
-      ui.reviewSaved = true;
-      await persistLocal(true);
-      render();
-    });
-  }
-
-  // Coach events
-  const openAiBtn = root.querySelector('[data-act="open-ai-settings"]');
-  if (openAiBtn) openAiBtn.addEventListener('click', () => openSettingsDialog('ai'));
-
-  const refInsBtn = root.querySelector('[data-act="refresh-insights"]');
-  if (refInsBtn) {
-    refInsBtn.addEventListener('click', async () => {
-      ui.coachBusy = true;
-      ui.coachToast = '';
-      render();
-      try {
-        const result = await generateCoachInsights(data);
-        coachLocal.cachedInsight = result;
-        coachLocal.insightDataAt = data.updatedAt;
-        await persistCoachLocal();
-      } catch (err) {
-        ui.coachToast = err.message === 'AI_AUTH_ERROR' ? 'API key rejected — check Settings → AI Coach.' : `Coach error: ${err.message}`;
-      } finally {
-        ui.coachBusy = false;
-        render();
-      }
-    });
-  }
 
   root.querySelectorAll('[data-apply-rec]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const rec = (coachLocal.cachedInsight?.recommendations || []).find((r) => r.id === btn.dataset.applyRec);
-      if (!rec || rec.applied) return;
-      for (const act of rec.actions || []) applyProposedAction(data, act);
-      rec.applied = true;
-      ui.coachToast = `Applied: ${rec.title}`;
-      await Promise.all([persistLocal(true), persistCoachLocal()]);
-      render();
+      const rec = getProactiveRecommendation(data);
+      if (rec && rec.action) {
+        applyProposedAction(data, rec.action);
+        ui.dismissedRecIds[rec.id] = true;
+        await persistLocal(true);
+        render();
+      }
     });
   });
 
-  root.querySelectorAll('[data-discuss-rec]').forEach((btn) => {
+  root.querySelectorAll('[data-chat-rec]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const inp = root.querySelector('#coach-chat-input');
-      if (inp && !inp.disabled) {
-        inp.value = `Walk me through "${btn.dataset.discussRec}" — what exact change should I make?`;
+      ui.tab = 'coach';
+      render();
+      const inp = document.getElementById('coach-input');
+      if (inp) {
+        inp.value = `Help me address this: ${btn.dataset.chatRec}`;
         inp.focus();
       }
     });
   });
 
-  const copyPromptBtn = root.querySelector('[data-act="copy-prompt"]');
-  if (copyPromptBtn) {
-    copyPromptBtn.addEventListener('click', async () => {
-      const text = buildClipboardPrompt(data);
-      try {
-        await navigator.clipboard.writeText(text);
-        ui.coachToast = 'Copied 14-day context + tough-love prompt to clipboard.';
-      } catch {
-        ui.coachToast = 'Clipboard blocked — tap again or export JSON in Settings.';
-      }
+  // Today events
+  root.querySelectorAll('[data-select-date]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ui.selectedDate = btn.dataset.selectDate;
       render();
+    });
+  });
+
+  const weightBtn = root.querySelector('#edit-weight-btn');
+  if (weightBtn) {
+    weightBtn.addEventListener('click', async () => {
+      const log = ensureDayLog(data, ui.selectedDate);
+      const curr = typeof log.weightKg === 'number' ? log.weightKg : getLatestKnownWeight(data);
+      const entered = window.prompt(`Weight (kg) for ${fmtShortDate(ui.selectedDate)}:`, curr.toFixed(1));
+      if (entered === null) return;
+      const num = parseFloat(entered);
+      if (!Number.isNaN(num) && num >= 25 && num <= 250) {
+        log.weightKg = Math.round(num * 10) / 10;
+        log.updatedAt = new Date().toISOString();
+        await persistLocal(true);
+        render();
+      }
     });
   }
 
-  const pinBtn = root.querySelector('[data-act="pin-insight"]');
-  if (pinBtn) {
-    pinBtn.addEventListener('click', async () => {
-      const ins = coachLocal.cachedInsight;
-      if (!ins) return;
-      const wk = isoWeekKey();
-      const prev = data.weeklyReviews?.[wk] || { wins: ['', ''], improvement: '', joy: 7, top3: ['', '', ''] };
-      data.weeklyReviews[wk] = {
-        ...prev,
-        coachSummary: (ins.bullets || []).join(' '),
-        updatedAt: new Date().toISOString()
-      };
-      ui.coachToast = `Pinned Coach verdict to ${wk} Review (syncs to GitHub).`;
+  const focusInput = root.querySelector('#today-focus-input');
+  if (focusInput) {
+    focusInput.addEventListener('change', async () => {
+      const log = ensureDayLog(data, ui.selectedDate);
+      log.adventure = focusInput.value.trim();
+      log.updatedAt = new Date().toISOString();
+      await persistLocal(true);
+    });
+  }
+
+  const focusDoneBtn = root.querySelector('#toggle-focus-done');
+  if (focusDoneBtn) {
+    focusDoneBtn.addEventListener('click', async () => {
+      const log = ensureDayLog(data, ui.selectedDate);
+      log.focusDone = !log.focusDone;
+      log.updatedAt = new Date().toISOString();
       await persistLocal(true);
       render();
     });
   }
 
-  const newChatBtn = root.querySelector('[data-act="new-chat"]');
-  if (newChatBtn) {
-    newChatBtn.addEventListener('click', async () => {
-      coachLocal.messages = [{
-        id: 'm_' + Date.now(),
-        role: 'coach',
-        text: 'Fresh session started (stored on this device only). Dictate a log, brain dump, or schedule/quest edit.'
-      }];
-      await persistCoachLocal();
-      render();
-    });
-  }
-
-  root.querySelectorAll('[data-act-id]').forEach((cb) => {
-    cb.addEventListener('change', async () => {
-      const msg = (coachLocal.messages || []).find((m) => m.id === cb.dataset.actMsg);
-      const act = msg?.actions?.find((a) => a.id === cb.dataset.actId);
-      if (act) act.checked = cb.checked;
-      await persistCoachLocal();
+  root.querySelectorAll('[data-toggle-habit]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const hid = btn.dataset.toggleHabit;
+      const log = ensureDayLog(data, ui.selectedDate);
+      setHabitDone(log, hid, !isHabitDone(log, hid));
+      log.updatedAt = new Date().toISOString();
+      await persistLocal(true);
       render();
     });
   });
 
-  root.querySelectorAll('[data-apply-msg]').forEach((btn) => {
+  const manageHabitsBtn = root.querySelector('#btn-manage-habits');
+  if (manageHabitsBtn) manageHabitsBtn.addEventListener('click', openHabitDialog);
+
+  // Coach events
+  const openAiSetBtn = root.querySelector('#coach-open-ai-settings');
+  if (openAiSetBtn) openAiSetBtn.addEventListener('click', () => openSettingsDialog('ai'));
+
+  const copyPromptBtn = root.querySelector('#coach-copy-prompt');
+  if (copyPromptBtn) {
+    copyPromptBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(buildClipboardPrompt(data, 'weekly'));
+        copyPromptBtn.textContent = '✓ Copied';
+      } catch {}
+    });
+  }
+
+  root.querySelectorAll('[data-quick-review]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cad = btn.dataset.quickReview;
+      const prompts = {
+        weekly: 'Run my Weekly Review based on the last 7 days of Fitbit stats, sleep, habits, and goals. Highlight my top win, 1 system tweak, and propose saving the weekly review.',
+        monthly: 'Run my Monthly Review across my weight trend, workout consistency, sleep, and completed goal steps. Suggest 1-2 adjustments for next month.',
+        quarterly: `Review my ${data.profile?.quarter || '2027-Q1'} progress and help me decide which goals to carry forward, complete, or adjust for the next quarter.`
+      };
+      submitCoachMessage(prompts[cad] || prompts.weekly);
+    });
+  });
+
+  const coachForm = root.querySelector('#coach-form');
+  if (coachForm) {
+    coachForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const inp = root.querySelector('#coach-input');
+      const txt = inp?.value.trim();
+      if (!txt || ui.coachBusy) return;
+      inp.value = '';
+      submitCoachMessage(txt);
+    });
+  }
+
+  const micBtn = root.querySelector('#coach-mic-btn');
+  if (micBtn) {
+    micBtn.addEventListener('click', toggleVoiceInput);
+  }
+
+  root.querySelectorAll('[data-act-msg]').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      const msg = coachLocal.messages.find((m) => m.id === chk.dataset.actMsg);
+      const act = msg?.actions?.find((a) => a.id === chk.dataset.actId);
+      if (act) act.checked = chk.checked;
+    });
+  });
+
+  root.querySelectorAll('[data-accept-msg]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const msg = (coachLocal.messages || []).find((m) => m.id === btn.dataset.applyMsg);
-      if (!msg || msg.applied) return;
+      const msg = coachLocal.messages.find((m) => m.id === btn.dataset.acceptMsg);
+      if (!msg || msg.status !== 'pending') return;
       const selected = (msg.actions || []).filter((a) => a.checked);
       for (const act of selected) applyProposedAction(data, act);
-      msg.applied = true;
-      ui.coachToast = `Applied ${selected.length} change${selected.length === 1 ? '' : 's'} and queued sync.`;
+      msg.status = 'accepted';
       await Promise.all([persistLocal(true), persistCoachLocal()]);
       render();
     });
   });
 
-  const chatForm = root.querySelector('#coach-chat-form');
-  if (chatForm) {
-    chatForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const inp = root.querySelector('#coach-chat-input');
-      const text = inp.value.trim();
-      if (!text || ui.coachBusy) return;
-      coachLocal.messages.push({ id: 'u_' + Date.now(), role: 'user', text });
-      ui.coachBusy = true;
-      ui.coachToast = '';
+  root.querySelectorAll('[data-reject-msg]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const msg = coachLocal.messages.find((m) => m.id === btn.dataset.rejectMsg);
+      if (!msg || msg.status !== 'pending') return;
+      msg.status = 'rejected';
       await persistCoachLocal();
       render();
-      try {
-        const replyMsg = await sendCoachTurn(data, coachLocal.messages.slice(0, -1), text);
-        coachLocal.messages.push(replyMsg);
-        await persistCoachLocal();
-      } catch (err) {
-        coachLocal.messages.push({
-          id: 'err_' + Date.now(),
-          role: 'coach',
-          text: err.message === 'AI_AUTH_ERROR'
-            ? 'API key was rejected (401/403). Check Settings → AI Coach.'
-            : `Request failed (${err.message}). Your message is saved locally; try again or use Copy Context.`
-        });
-        await persistCoachLocal();
-      } finally {
-        ui.coachBusy = false;
-        render();
-        const sc = document.getElementById('app-main');
-        sc.scrollTop = sc.scrollHeight;
-      }
     });
+  });
+}
+
+async function submitCoachMessage(userText) {
+  if (!isAIConfigured()) {
+    openSettingsDialog('ai');
+    return;
+  }
+  coachLocal.messages.push({ id: 'u_' + Date.now(), role: 'user', text: userText });
+  ui.coachBusy = true;
+  render();
+  const main = document.getElementById('app-main');
+  main.scrollTop = main.scrollHeight;
+
+  try {
+    const reply = await sendCoachTurn(data, coachLocal.messages.slice(0, -1), userText);
+    coachLocal.messages.push(reply);
+  } catch (err) {
+    coachLocal.messages.push({
+      id: 'err_' + Date.now(),
+      role: 'coach',
+      text: err.message === 'AI_AUTH_ERROR'
+        ? 'API key rejected (401/403). Check your key & Model ID in Settings → AI Coach (try clicking Load Models).'
+        : `Coach error: ${err.message}`,
+      actions: [],
+      status: 'pending'
+    });
+  } finally {
+    ui.coachBusy = false;
+    await persistCoachLocal();
+    render();
+    main.scrollTop = main.scrollHeight;
   }
 }
 
-// ---------- Native <dialog> Modals ----------
-const captureDialog = document.getElementById('capture-dialog');
-const questDialog = document.getElementById('quest-dialog');
-const quarterDialog = document.getElementById('quarter-dialog');
-const settingsDialog = document.getElementById('settings-dialog');
-
-function styleCaptureBuckets() {
-  document.querySelectorAll('[data-cap-bucket]').forEach((btn) => {
-    btn.classList.toggle('btn-soft', btn.dataset.capBucket === ui.captureBucket);
-  });
+function toggleVoiceInput() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    window.alert('Voice dictation is not supported in this browser. Type your message instead.');
+    return;
+  }
+  if (ui.listening && recognition) {
+    recognition.stop();
+    ui.listening = false;
+    render();
+    return;
+  }
+  recognition = new SR();
+  recognition.lang = 'en-US';
+  recognition.interimResults = false;
+  ui.listening = true;
+  render();
+  recognition.onresult = (ev) => {
+    const transcript = ev.results?.[0]?.[0]?.transcript || '';
+    ui.listening = false;
+    render();
+    const inp = document.getElementById('coach-input');
+    if (inp && transcript) {
+      inp.value = transcript;
+      inp.focus();
+    }
+  };
+  recognition.onerror = () => { ui.listening = false; render(); };
+  recognition.onend = () => { ui.listening = false; render(); };
+  recognition.start();
 }
 
-function openQuestDialog(questId) {
-  const q = questId ? (data.quests || []).find((x) => x.id === questId) : null;
-  document.getElementById('quest-dlg-title').textContent = q ? 'Edit Quest' : 'Add Quest';
-  document.getElementById('q-id').value = q ? q.id : '';
-  document.getElementById('q-title').value = q ? q.title : '';
-  document.getElementById('q-tier').value = q ? q.tier : 'Side Quest';
-  document.getElementById('q-status').value = q ? q.status : 'green';
-  document.getElementById('q-target').value = q ? q.target : '';
-  document.getElementById('q-phase').value = q ? (q.phase || '') : '';
-  document.getElementById('q-why').value = q ? (q.why || '') : '';
-  document.getElementById('q-antigoal').value = q ? (q.antiGoal || '') : '';
-  document.getElementById('q-moves').value = q ? (q.moves || []).join('\n') : '';
-  document.getElementById('q-obstacle').value = q ? (q.woop?.obstacle || '') : '';
-  document.getElementById('q-plan').value = q ? (q.woop?.plan || '') : '';
-  document.getElementById('q-delete-btn').hidden = !q;
-  questDialog.showModal();
+// ---------- Dialogs ----------
+function openGoalDialog(goalId) {
+  const dlg = document.getElementById('goal-dialog');
+  const g = goalId ? (data.goals || []).find((x) => x.id === goalId) : null;
+  document.getElementById('goal-dlg-title').textContent = g ? 'Edit Goal' : 'Add Personal Goal';
+  document.getElementById('g-id').value = g ? g.id : '';
+  document.getElementById('g-title').value = g ? g.title : '';
+  document.getElementById('g-why').value = g ? (g.why || '') : '';
+  document.getElementById('g-category').value = g ? (g.category || 'personal') : 'personal';
+  document.getElementById('g-status').value = g ? (g.status || 'green') : 'green';
+  document.getElementById('g-target-num').value = g?.metric?.target || '';
+  document.getElementById('g-target-unit').value = g?.metric?.unit || '';
+  document.getElementById('g-delete-btn').hidden = !g;
+  dlg.showModal();
+}
+
+function openStepDialog(goalId) {
+  const dlg = document.getElementById('step-dialog');
+  const g = (data.goals || []).find((x) => x.id === goalId);
+  document.getElementById('step-dlg-title').textContent = g ? `Add Step · ${g.title}` : 'Add Goal Step';
+  document.getElementById('st-goal-id').value = goalId;
+  document.getElementById('st-title').value = '';
+  document.getElementById('st-when').value = '';
+  dlg.showModal();
+}
+
+function openHabitDialog() {
+  const dlg = document.getElementById('habit-dialog');
+  const sel = document.getElementById('h-goal');
+  sel.innerHTML = (data.goals || []).map((g) => `<option value="${esc(g.id)}">${esc(g.title)}</option>`).join('');
+  document.getElementById('h-label').value = '';
+  renderHabitManageList();
+  dlg.showModal();
+}
+
+function renderHabitManageList() {
+  const list = document.getElementById('habit-manage-list');
+  const active = (data.habitDefs || []).filter((h) => h.active !== false);
+  list.innerHTML = active.map((h) => `
+    <div class="step-row">
+      <div style="min-width:0;">
+        <div style="font-weight:600;">${esc(h.label)}</div>
+        <div class="text-xs muted">${esc(h.group || 'Anytime')}</div>
+      </div>
+      <button type="button" class="btn-ghost" style="color:var(--err);" data-archive-habit="${esc(h.id)}">Remove</button>
+    </div>
+  `).join('');
+
+  list.querySelectorAll('[data-archive-habit]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const h = (data.habitDefs || []).find((x) => x.id === btn.dataset.archiveHabit);
+      if (h) h.active = false;
+      await persistLocal(true);
+      renderHabitManageList();
+      render();
+    });
+  });
 }
 
 function openQuarterDialog() {
-  const curr = data.profile.quarter || '2027-Q1';
-  const nextGuess = curr.replace(/Q([1-4])$/, (_, n) => (n === '4' ? 'Q1' : `Q${Number(n) + 1}`));
-  document.getElementById('nq-label').value = nextGuess === curr ? '2027-Q2' : nextGuess;
+  const dlg = document.getElementById('quarter-dialog');
+  const currQ = data.profile?.quarter || '2027-Q1';
+  const m = currQ.match(/^(\d{4})-Q([1-4])$/);
+  const nextQ = m ? (Number(m[2]) < 4 ? `${m[1]}-Q${Number(m[2]) + 1}` : `${Number(m[1]) + 1}-Q1`) : '2027-Q2';
+  document.getElementById('nq-label').value = nextQ;
   document.getElementById('nq-start').value = dateKey();
-  document.getElementById('nq-weight').value = Math.max(50, Number((data.profile.q1TargetWeightKg - 4).toFixed(1)));
-  quarterDialog.showModal();
+  document.getElementById('nq-weight').value = Math.max(50, Math.round(getLatestKnownWeight(data) - 5));
+
+  const rows = document.getElementById('nq-goal-rows');
+  rows.innerHTML = (data.goals || []).map((g) => `
+    <div class="step-row">
+      <span style="font-weight:600;flex:1;min-width:0;">${esc(g.title)}</span>
+      <select class="select" style="width:auto;min-block-size:34px;padding:4px 8px;font-size:0.75rem;" data-rollover-goal="${esc(g.id)}">
+        <option value="carry" selected>Roll forward</option>
+        <option value="complete">Completed</option>
+        <option value="archive">Pause / Drop</option>
+      </select>
+    </div>
+  `).join('');
+  dlg.showModal();
 }
 
-function renderSettingsUI() {
-  document.querySelectorAll('[data-set-tab]').forEach((btn) => {
-    btn.classList.toggle('btn-primary', btn.dataset.setTab === ui.settingsTab);
-  });
-  document.getElementById('set-pane-general').hidden = ui.settingsTab !== 'general';
-  document.getElementById('ai-settings-form').hidden = ui.settingsTab !== 'ai';
-  document.getElementById('set-pane-sync').hidden = ui.settingsTab !== 'sync';
+function openSettingsDialog(initialTab = 'general') {
+  ui.settingsTab = initialTab;
+  const dlg = document.getElementById('settings-dialog');
+  document.getElementById('settings-toast').textContent = '';
 
-  // Theme picker
-  const prefs = loadThemePrefs();
-  document.getElementById('palette-picker').innerHTML = PALETTES.map((p) => `
-    <button type="button" class="chip ${prefs.palette === p.id ? 'active' : ''}" data-pick-palette="${p.id}">
-      <span class="palette-swatch" style="background:${p.light};"></span>
-      <span>${p.name}</span>
-    </button>
-  `).join('');
-  document.querySelectorAll('[data-pick-palette]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const cur = loadThemePrefs();
-      applyTheme(btn.dataset.pickPalette, cur.mode);
-      renderSettingsUI();
-    });
-  });
-  document.querySelectorAll('[data-mode-pick]').forEach((btn) => {
-    btn.classList.toggle('btn-soft', btn.dataset.modePick === prefs.mode);
-  });
+  // Targets
+  document.getElementById('t-start-wt').value = data.profile?.startWeightKg ?? getLatestKnownWeight(data);
+  document.getElementById('t-target-wt').value = data.profile?.targetWeightKg ?? 80;
+  document.getElementById('t-bedtime').value = data.profile?.bedtimeCutoff || '22:45';
+  document.getElementById('t-winddown').value = data.profile?.windDownTime || '22:15';
+  document.getElementById('t-sleep-pct').value = data.profile?.sleepTargetPct ?? 80;
+  document.getElementById('t-wk-target').value = data.profile?.workoutsPerWeekTarget ?? 5;
 
-  // Core Guardrails
-  document.getElementById('gr-bedtime').value = data.profile.bedtimeCutoff || '22:45';
-  document.getElementById('gr-sleep-pct').value = data.profile.sleepTargetPct ?? 80;
-  document.getElementById('gr-target-wt').value = data.profile.q1TargetWeightKg ?? 72.0;
-  document.getElementById('gr-yt-hrs').value = ((data.profile.ytWeeklyCapMins || 270) / 60).toFixed(1);
-
-  // AI settings
+  // AI Coach
   const aiCfg = loadAIConfig();
-  document.querySelectorAll('[data-ai-preset]').forEach((btn) => {
-    btn.classList.toggle('btn-soft', btn.dataset.aiPreset === aiCfg.provider);
-  });
-  document.getElementById('ai-url').value = aiCfg.url || '';
-  document.getElementById('ai-model').value = aiCfg.model || '';
+  document.getElementById('ai-url').value = aiCfg.url || AI_PRESETS.gemini.url;
+  document.getElementById('ai-model').value = aiCfg.model || AI_PRESETS.gemini.model;
   document.getElementById('ai-key').value = aiCfg.apiKey || '';
+  document.getElementById('ai-model-select').hidden = true;
+  document.getElementById('ai-models-hint').textContent = 'Default: gemini-helium. Click Load Models to fetch live models for your key.';
+  highlightAiPreset(aiCfg.provider || 'gemini');
 
-  // GitHub settings
+  // GitHub Sync
   const ghCfg = loadGitHubConfig();
   document.getElementById('gh-owner').value = ghCfg.owner || '';
   document.getElementById('gh-repo').value = ghCfg.repo || 'questos-2027-data';
   document.getElementById('gh-token').value = ghCfg.token || '';
+
+  renderPaletteAndModePickers();
+  switchSettingsTab(initialTab);
+  updateSyncIndicators();
+  dlg.showModal();
 }
 
-function openSettingsDialog(tab = 'general') {
+function switchSettingsTab(tab) {
   ui.settingsTab = tab;
-  document.getElementById('settings-toast').textContent = '';
-  renderSettingsUI();
-  settingsDialog.showModal();
+  document.getElementById('set-pane-general').hidden = tab !== 'general';
+  document.getElementById('ai-settings-form').hidden = tab !== 'ai';
+  document.getElementById('set-pane-sync').hidden = tab !== 'sync';
+  document.querySelectorAll('[data-set-tab]').forEach((b) => {
+    b.classList.toggle('btn-primary', b.dataset.setTab === tab);
+  });
 }
 
-function setSettingsToast(msg) {
-  document.getElementById('settings-toast').textContent = msg;
-}
+function renderPaletteAndModePickers() {
+  const prefs = loadThemePrefs();
+  const currPal = prefs.palette || 'teal';
+  const currMode = prefs.mode || 'auto';
 
-function wireGlobalShell() {
-  document.querySelectorAll('.nav-ico').forEach((el) => { el.innerHTML = ICONS[el.dataset.ico]; });
-  document.getElementById('ico-plus-top').innerHTML = ICONS.plus;
+  const palWrap = document.getElementById('palette-picker');
+  palWrap.innerHTML = PALETTES.map((p) => `
+    <button type="button" class="chip ${p.id === currPal ? 'active' : ''}" data-pal-pick="${p.id}">
+      <span class="palette-swatch" style="background:${p.color};"></span>
+      <span>${p.label}</span>
+    </button>
+  `).join('');
 
-  document.querySelectorAll('.nav-btn').forEach((btn) => {
+  palWrap.querySelectorAll('[data-pal-pick]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      ui.tab = btn.dataset.tab;
-      ui.reviewSaved = false;
-      render();
+      applyTheme(btn.dataset.palPick, loadThemePrefs().mode || 'auto');
+      renderPaletteAndModePickers();
     });
   });
+
+  document.querySelectorAll('[data-mode-pick]').forEach((btn) => {
+    btn.classList.toggle('btn-primary', btn.dataset.modePick === currMode);
+  });
+}
+
+function highlightAiPreset(provider) {
+  document.querySelectorAll('[data-ai-preset]').forEach((b) => {
+    b.classList.toggle('btn-soft', b.dataset.aiPreset === provider);
+  });
+}
+
+// ---------- Static Wiring & Safari Light-Dismiss Fallback ----------
+function wireStaticControls() {
+  document.getElementById('brand-logo').innerHTML = ICONS.logo;
+  document.getElementById('ico-gear').innerHTML = ICONS.settings;
+  document.querySelectorAll('.nav-ico').forEach((el) => {
+    el.innerHTML = ICONS[el.dataset.ico] || '';
+  });
+
+  document.querySelectorAll('.nav-pill-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ui.tab = btn.dataset.tab;
+      render();
+      document.getElementById('app-main').scrollTop = 0;
+    });
+  });
+
+  document.getElementById('open-settings-btn').addEventListener('click', () => openSettingsDialog('general'));
 
   document.querySelectorAll('[data-close-dlg]').forEach((btn) => {
     btn.addEventListener('click', () => document.getElementById(btn.dataset.closeDlg)?.close());
   });
 
-  // Safari fallback for closedby="any" (modern-web-guidance)
+  // Safari fallback for <dialog closedby="any"> light-dismiss
   if (!('closedBy' in HTMLDialogElement.prototype)) {
-    const outside = (e, dlg) => {
-      const r = dlg.getBoundingClientRect();
+    const outside = (e, dialog) => {
+      const r = dialog.getBoundingClientRect();
       return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
     };
-    [captureDialog, questDialog, quarterDialog, settingsDialog].forEach((dlg) => {
-      let downOut = false;
-      dlg.addEventListener('pointerdown', (e) => { downOut = outside(e, dlg); });
-      dlg.addEventListener('pointerup', (e) => { if (downOut && outside(e, dlg)) dlg.close(); });
+    for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, dialog); });
+      dialog.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e, dialog)) dialog.close(); });
+    }
+  }
+
+  // Listen to OS light/dark changes when mode === 'auto'
+  const darkMQ = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+  if (darkMQ && darkMQ.addEventListener) {
+    darkMQ.addEventListener('change', () => {
+      const prefs = loadThemePrefs();
+      if ((prefs.mode || 'auto') === 'auto') applyTheme(prefs.palette || 'teal', 'auto');
     });
   }
 
-  // Quick Capture
-  document.getElementById('open-capture-btn').addEventListener('click', () => {
-    styleCaptureBuckets();
-    captureDialog.showModal();
-    document.getElementById('capture-input').focus();
-  });
-  document.querySelectorAll('[data-cap-bucket]').forEach((btn) => {
-    btn.addEventListener('click', () => { ui.captureBucket = btn.dataset.capBucket; styleCaptureBuckets(); });
-  });
-  document.getElementById('capture-form').addEventListener('submit', async (e) => {
+  // Goal Form
+  document.getElementById('goal-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const inp = document.getElementById('capture-input');
-    const text = inp.value.trim();
-    if (!text) return;
-    const now = new Date().toISOString();
-    data.inbox.unshift({ id: 'cap_' + Date.now(), text, bucket: ui.captureBucket, done: false, createdAt: now, updatedAt: now });
-    inp.value = '';
-    captureDialog.close();
+    const id = document.getElementById('g-id').value.trim();
+    const title = document.getElementById('g-title').value.trim();
+    if (!title) return;
+    const why = document.getElementById('g-why').value.trim();
+    const category = document.getElementById('g-category').value;
+    const status = document.getElementById('g-status').value;
+    const targetNum = parseInt(document.getElementById('g-target-num').value, 10);
+    const targetUnit = document.getElementById('g-target-unit').value.trim();
+
+    const existing = id ? (data.goals || []).find((g) => g.id === id) : null;
+    if (existing) {
+      existing.title = title;
+      existing.why = why;
+      existing.category = category;
+      existing.status = status;
+      if (targetNum > 0) existing.metric = { ...(existing.metric || {}), type: 'counter', target: targetNum, unit: targetUnit || 'items' };
+    } else {
+      data.goals.push({
+        id: 'g_' + Date.now().toString(36),
+        title,
+        why,
+        category,
+        status,
+        quarter: data.profile?.quarter || '2027-Q1',
+        metric: targetNum > 0 ? { type: 'counter', target: targetNum, unit: targetUnit || 'items' } : { type: 'milestones' },
+        steps: []
+      });
+    }
+    document.getElementById('goal-dialog').close();
     await persistLocal(true);
     render();
   });
 
-  // Quest Editor
-  document.getElementById('quest-form').addEventListener('submit', async (e) => {
+  document.getElementById('g-delete-btn').addEventListener('click', async () => {
+    const id = document.getElementById('g-id').value.trim();
+    if (!id || !window.confirm('Delete this goal?')) return;
+    data.goals = (data.goals || []).filter((g) => g.id !== id);
+    document.getElementById('goal-dialog').close();
+    await persistLocal(true);
+    render();
+  });
+
+  // Step Form
+  document.getElementById('step-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const id = document.getElementById('q-id').value.trim();
-    const moves = document.getElementById('q-moves').value.split('\n').map((s) => s.trim()).filter(Boolean);
-    const payload = {
-      id: id || 'q_' + Date.now(),
-      title: document.getElementById('q-title').value.trim(),
-      tier: document.getElementById('q-tier').value.trim() || 'Side Quest',
-      status: document.getElementById('q-status').value,
-      target: document.getElementById('q-target').value.trim(),
-      phase: document.getElementById('q-phase').value.trim(),
-      why: document.getElementById('q-why').value.trim(),
-      antiGoal: document.getElementById('q-antigoal').value.trim(),
-      moves,
-      woop: {
-        obstacle: document.getElementById('q-obstacle').value.trim(),
-        plan: document.getElementById('q-plan').value.trim()
-      }
-    };
-    const idx = (data.quests || []).findIndex((x) => x.id === payload.id);
-    if (idx >= 0) data.quests[idx] = payload;
-    else data.quests.push(payload);
-    questDialog.close();
+    const gid = document.getElementById('st-goal-id').value;
+    const title = document.getElementById('st-title').value.trim();
+    const when = document.getElementById('st-when').value.trim();
+    if (!title) return;
+    applyProposedAction(data, { type: 'add_goal_step', goalId: gid, title, targetWhen: when });
+    document.getElementById('step-dialog').close();
     await persistLocal(true);
     render();
   });
 
-  document.getElementById('q-delete-btn').addEventListener('click', async () => {
-    const id = document.getElementById('q-id').value;
-    if (!id) return;
-    data.quests = (data.quests || []).filter((x) => x.id !== id);
-    questDialog.close();
+  // Habit Form
+  document.getElementById('habit-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const label = document.getElementById('h-label').value.trim();
+    if (!label) return;
+    applyProposedAction(data, {
+      type: 'add_habit',
+      habitLabel: label,
+      group: document.getElementById('h-group').value,
+      goalId: document.getElementById('h-goal').value
+    });
+    document.getElementById('h-label').value = '';
     await persistLocal(true);
+    renderHabitManageList();
     render();
   });
 
-  // Start New Quarter
+  // Quarter Rollover Form
+  document.getElementById('open-rollover-btn').addEventListener('click', () => {
+    document.getElementById('settings-dialog').close();
+    openQuarterDialog();
+  });
+
   document.getElementById('quarter-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    archiveAndStartNewQuarter(data, {
+    const goalActions = {};
+    document.querySelectorAll('[data-rollover-goal]').forEach((sel) => {
+      goalActions[sel.dataset.rolloverGoal] = sel.value;
+    });
+    rolloverToNextQuarter(data, {
       quarter: document.getElementById('nq-label').value.trim(),
       quarterStart: document.getElementById('nq-start').value,
-      q1TargetWeightKg: parseFloat(document.getElementById('nq-weight').value)
+      targetWeightKg: parseFloat(document.getElementById('nq-weight').value),
+      goalActions
     });
-    quarterDialog.close();
+    document.getElementById('quarter-dialog').close();
     await persistLocal(true);
     render();
   });
 
-  // Settings dialog
-  document.getElementById('open-settings-btn').addEventListener('click', () => {
-    openSettingsDialog(isGitHubConfigured() ? 'general' : 'sync');
-  });
+  // Settings Tabs & Mode
   document.querySelectorAll('[data-set-tab]').forEach((btn) => {
-    btn.addEventListener('click', () => { ui.settingsTab = btn.dataset.setTab; setSettingsToast(''); renderSettingsUI(); });
+    btn.addEventListener('click', () => switchSettingsTab(btn.dataset.setTab));
   });
+
   document.querySelectorAll('[data-mode-pick]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const cur = loadThemePrefs();
-      applyTheme(cur.palette, btn.dataset.modePick);
-      renderSettingsUI();
+      applyTheme(loadThemePrefs().palette || 'teal', btn.dataset.modePick);
+      renderPaletteAndModePickers();
     });
   });
 
-  document.getElementById('guardrails-form').addEventListener('submit', async (e) => {
+  // Targets Form
+  document.getElementById('targets-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    data.profile.bedtimeCutoff = document.getElementById('gr-bedtime').value || '22:45';
-    data.profile.sleepTargetPct = parseInt(document.getElementById('gr-sleep-pct').value, 10) || 80;
-    data.profile.q1TargetWeightKg = parseFloat(document.getElementById('gr-target-wt').value) || data.profile.q1TargetWeightKg;
-    data.profile.ytWeeklyCapMins = Math.round((parseFloat(document.getElementById('gr-yt-hrs').value) || 4.5) * 60);
+    applyProposedAction(data, {
+      type: 'update_profile',
+      patch: {
+        startWeightKg: parseFloat(document.getElementById('t-start-wt').value) || data.profile.startWeightKg,
+        targetWeightKg: parseFloat(document.getElementById('t-target-wt').value) || data.profile.targetWeightKg,
+        bedtimeCutoff: document.getElementById('t-bedtime').value || '22:45',
+        windDownTime: document.getElementById('t-winddown').value || '22:15',
+        sleepTargetPct: parseInt(document.getElementById('t-sleep-pct').value, 10) || 80,
+        workoutsPerWeekTarget: parseInt(document.getElementById('t-wk-target').value, 10) || 5
+      }
+    });
     await persistLocal(true);
-    setSettingsToast('Guardrails saved & queued for sync.');
     render();
+    document.getElementById('settings-toast').textContent = 'Targets saved.';
   });
 
-  // AI Presets & Save
+  // AI Coach Settings + Live Load Models
   document.querySelectorAll('[data-ai-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const p = btn.dataset.aiPreset;
-      const cur = loadAIConfig();
-      cur.provider = p;
-      cur.url = AI_PRESETS[p].url;
-      cur.model = AI_PRESETS[p].model;
-      saveAIConfig(cur);
-      renderSettingsUI();
+      const p = AI_PRESETS[btn.dataset.aiPreset];
+      if (!p) return;
+      document.getElementById('ai-url').value = p.url;
+      document.getElementById('ai-model').value = p.model;
+      document.getElementById('ai-model-select').hidden = true;
+      highlightAiPreset(btn.dataset.aiPreset);
     });
+  });
+
+  document.getElementById('load-models-btn').addEventListener('click', async () => {
+    const hint = document.getElementById('ai-models-hint');
+    const select = document.getElementById('ai-model-select');
+    const modelInput = document.getElementById('ai-model');
+    const activePresetBtn = document.querySelector('[data-ai-preset].btn-soft');
+    const provider = activePresetBtn ? activePresetBtn.dataset.aiPreset : 'gemini';
+    const tempCfg = {
+      provider,
+      url: document.getElementById('ai-url').value.trim(),
+      apiKey: document.getElementById('ai-key').value.trim()
+    };
+
+    hint.textContent = 'Loading models…';
+    try {
+      const models = await fetchAvailableModels(tempCfg);
+      if (!models.length) {
+        hint.textContent = 'No compatible text models returned for this key.';
+        return;
+      }
+      select.innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+      const curr = modelInput.value.trim();
+      if (models.some((m) => m.id === curr)) select.value = curr;
+      else modelInput.value = models[0].id;
+      select.hidden = false;
+      hint.textContent = `Loaded ${models.length} live models. Pick one above or edit manually.`;
+    } catch (err) {
+      hint.textContent = err.message === 'ENTER_API_KEY_FIRST'
+        ? 'Paste your API key above first, then click Load Models.'
+        : err.message === 'AI_AUTH_ERROR'
+          ? 'API key rejected (401/403). Double-check the key.'
+          : `Could not load models: ${err.message}`;
+    }
+  });
+
+  document.getElementById('ai-model-select').addEventListener('change', (e) => {
+    document.getElementById('ai-model').value = e.target.value;
   });
 
   document.getElementById('ai-settings-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    const cur = loadAIConfig();
+    const activePresetBtn = document.querySelector('[data-ai-preset].btn-soft');
     saveAIConfig({
-      provider: cur.provider,
+      provider: activePresetBtn ? activePresetBtn.dataset.aiPreset : 'gemini',
       url: document.getElementById('ai-url').value.trim(),
       model: document.getElementById('ai-model').value.trim(),
       apiKey: document.getElementById('ai-key').value.trim()
     });
-    setSettingsToast('AI Coach settings saved on this device.');
+    document.getElementById('settings-toast').textContent = 'AI Coach saved on this device.';
     render();
   });
 
-  // GitHub Sync Connect / Push / Export / Import
+  // GitHub Sync Settings
   document.getElementById('gh-settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const cfg = {
+    saveGitHubConfig({
       owner: document.getElementById('gh-owner').value.trim(),
       repo: document.getElementById('gh-repo').value.trim(),
       path: 'data.json',
       branch: 'main',
       token: document.getElementById('gh-token').value.trim()
-    };
-    saveGitHubConfig(cfg);
-    await requestPersistence();
-    setSettingsToast('Connecting to private repo…');
-    try {
-      const remote = await pullFromGitHub(cfg);
-      if (remote.data) {
-        // Pull remote as source of truth on initial connect (or merge if local has logs)
-        const hasLocalLogs = Object.keys(data.dailyLogs || {}).length > 0;
-        data = hasLocalLogs ? mergeData(data, remote.data) : remote.data;
-        syncMeta = { sha: remote.sha, dirty: hasLocalLogs, lastSyncedAt: new Date().toISOString() };
-        await Promise.all([idbSet('appData', data), idbSet('syncMeta', syncMeta)]);
-        if (hasLocalLogs) await flushSyncOutbox(false);
-        ui.syncState = 'synced';
-        setSettingsToast(`Connected & loaded ${cfg.owner}/${cfg.repo}.`);
-      } else {
-        syncMeta = { sha: null, dirty: true, lastSyncedAt: null };
-        await flushSyncOutbox(false);
-        setSettingsToast(`Initialized data.json in ${cfg.owner}/${cfg.repo}.`);
-      }
-      updateSyncBadge();
-      render();
-    } catch (err) {
-      ui.syncState = err.message === 'AUTH_EXPIRED' ? 'auth_error' : 'error';
-      updateSyncBadge();
-      setSettingsToast(err.message === 'AUTH_EXPIRED' ? 'Token unauthorized (401) — verify repo Contents R/W scope.' : `Sync error: ${err.message}`);
-    }
+    });
+    await syncWithGitHub({ pull: true, push: true, toastEl: document.getElementById('settings-toast') });
   });
 
   document.getElementById('gh-push-now-btn').addEventListener('click', async () => {
-    setSettingsToast('Syncing…');
-    await flushSyncOutbox(true);
-    setSettingsToast(ui.syncState === 'synced' ? 'Synced cleanly with GitHub.' : `Sync status: ${ui.syncState}`);
+    await syncWithGitHub({ pull: true, push: true, toastEl: document.getElementById('settings-toast') });
   });
 
   document.getElementById('export-csv-btn').addEventListener('click', () => {
-    triggerDownload(`questos-${data.profile.quarter || '2027'}.csv`, buildDailyLogsCSV(data), 'text/csv;charset=utf-8');
-    setSettingsToast('Downloaded CSV (ready for Google Sheets).');
+    triggerDownload(`superfocus-logs-${dateKey()}.csv`, buildDailyLogsCSV(data), 'text/csv;charset=utf-8');
   });
 
   document.getElementById('export-json-btn').addEventListener('click', () => {
-    triggerDownload(`questos-backup-${dateKey()}.json`, JSON.stringify(data, null, 2), 'application/json');
-    setSettingsToast('Downloaded JSON backup.');
+    triggerDownload(`superfocus-backup-${dateKey()}.json`, JSON.stringify(data, null, 2), 'application/json');
   });
 
   document.getElementById('import-json-input').addEventListener('change', async (e) => {
@@ -1674,119 +1377,78 @@ function wireGlobalShell() {
     if (!file) return;
     try {
       const parsed = JSON.parse(await file.text());
-      if (!parsed || !parsed.profile || !Array.isArray(parsed.quests)) throw new Error('Invalid QuestOS JSON');
-      data = parsed;
+      data = migrateData(parsed);
       await persistLocal(true);
-      setSettingsToast('Imported JSON backup successfully.');
       render();
-    } catch (err) {
-      setSettingsToast(`Import failed: ${err.message}`);
+      document.getElementById('settings-toast').textContent = 'Backup imported.';
+    } catch {
+      document.getElementById('settings-toast').textContent = 'Invalid JSON file.';
     }
     e.target.value = '';
   });
 
-  // Auto theme listener
-  if (window.matchMedia) {
-    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-      const cur = loadThemePrefs();
-      if (cur.mode === 'auto') applyTheme(cur.palette, 'auto');
-    });
-  }
-}
-
-// ---------- Service Worker Updates & Install Prompt (offline-first-pwa rules) ----------
-function wireOfflineAndUpdates() {
-  const showUpdateBanner = () => {
-    document.getElementById('update-banner').hidden = false;
-  };
-  document.getElementById('update-refresh-btn').addEventListener('click', () => location.reload());
+  // Online/Offline & Service Worker Updates
+  window.addEventListener('online', () => {
+    updateSyncIndicators();
+    if (syncMeta.dirty) syncWithGitHub({ push: true });
+  });
+  window.addEventListener('offline', updateSyncIndicators);
 
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.addEventListener('message', (e) => {
-      if (e.data?.type === 'SW_HTML_UPDATED') showUpdateBanner();
-    });
-
-    // Compare controller scriptURL before & after to avoid false banner on scope handover
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      const nextURL = navigator.serviceWorker.controller?.scriptURL || null;
-      if (window.__swPrevScriptURL && nextURL && nextURL === window.__swPrevScriptURL) {
-        showUpdateBanner();
-      }
-      window.__swPrevScriptURL = nextURL;
-    });
-
-    const checkSWUpdate = () => {
-      window.__swRegPromise?.then((reg) => reg?.update?.()).catch(() => {});
-    };
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
-        checkSWUpdate();
-        flushSyncOutbox(true);
+    navigator.serviceWorker.addEventListener('message', (ev) => {
+      if (ev.data?.type === 'SW_HTML_UPDATED') {
+        document.getElementById('update-banner').hidden = false;
       }
     });
-    setInterval(checkSWUpdate, 3600000);
   }
+  document.getElementById('update-refresh-btn').addEventListener('click', () => location.reload());
 
-  window.addEventListener('online', () => flushSyncOutbox(true));
-  window.addEventListener('offline', () => { ui.syncState = 'offline'; updateSyncBadge(); });
-
-  // Non-standalone install hint (never runs when installed)
-  const isStandalone = document.documentElement.classList.contains('is-standalone');
-  if (!isStandalone && !localStorage.getItem(INSTALL_DISMISS_KEY)) {
-    const banner = document.getElementById('install-banner');
-    const actionBtn = document.getElementById('install-action-btn');
-    const hintText = document.getElementById('install-hint-text');
-
-    window.addEventListener('beforeinstallprompt', (e) => {
-      e.preventDefault();
-      deferredInstallPrompt = e;
-      actionBtn.hidden = false;
-      banner.hidden = false;
-    });
-
-    actionBtn.addEventListener('click', async () => {
-      if (!deferredInstallPrompt) return;
-      deferredInstallPrompt.prompt();
-      await deferredInstallPrompt.userChoice;
-      deferredInstallPrompt = null;
-      banner.hidden = true;
-    });
-
-    // iOS Safari Share-sheet hint on mobile only
-    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
-    if (isIOS) {
-      hintText.textContent = 'Install on iPhone: tap Share → Add to Home Screen.';
-      banner.hidden = false;
+  // Install Hint
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    if (!localStorage.getItem(INSTALL_DISMISS_KEY)) {
+      document.getElementById('install-banner').hidden = false;
+      document.getElementById('install-action-btn').hidden = false;
     }
-
-    document.getElementById('install-dismiss-btn').addEventListener('click', () => {
-      localStorage.setItem(INSTALL_DISMISS_KEY, '1');
-      banner.hidden = true;
-    });
-  }
+  });
+  document.getElementById('install-action-btn').addEventListener('click', async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice;
+    deferredInstallPrompt = null;
+    document.getElementById('install-banner').hidden = true;
+  });
+  document.getElementById('install-dismiss-btn').addEventListener('click', () => {
+    localStorage.setItem(INSTALL_DISMISS_KEY, '1');
+    document.getElementById('install-banner').hidden = true;
+  });
 }
 
 // ---------- Boot ----------
-async function init() {
-  const savedData = await idbGet('appData');
-  const savedMeta = await idbGet('syncMeta');
-  const savedCoach = await idbGet('coachLocal');
+async function boot() {
+  wireStaticControls();
+  requestPersistence();
 
-  if (savedData && savedData.profile) data = savedData;
-  if (savedMeta) syncMeta = savedMeta;
-  if (savedCoach && Array.isArray(savedCoach.messages)) coachLocal = savedCoach;
+  const [storedData, storedMeta, storedCoach] = await Promise.all([
+    idbGet('appData'),
+    idbGet('syncMeta'),
+    idbGet('coachLocal')
+  ]);
 
-  const theme = loadThemePrefs();
-  applyTheme(theme.palette, theme.mode);
+  data = migrateData(storedData || createDefaultData());
+  if (storedMeta) syncMeta = { ...syncMeta, ...storedMeta };
+  if (storedCoach && Array.isArray(storedCoach.messages)) coachLocal = storedCoach;
 
-  wireGlobalShell();
-  wireOfflineAndUpdates();
-  updateSyncBadge();
+  const prefs = loadThemePrefs();
+  applyTheme(prefs.palette || 'teal', prefs.mode || 'auto');
+
+  updateSyncIndicators();
   render();
 
   if (isGitHubConfigured() && navigator.onLine) {
-    flushSyncOutbox(true);
+    syncWithGitHub({ pull: true, push: false });
   }
 }
 
-init();
+boot();

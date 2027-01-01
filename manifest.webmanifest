@@ -1,12 +1,12 @@
 {
   "id": "./",
-  "name": "QuestOS 2027",
-  "short_name": "QuestOS",
-  "description": "Offline-first personal operating system for 90-day Quarterly Quests, 100-Hour Weekly Blueprint, and Tough-Love AI Coach.",
+  "name": "Superfocus",
+  "short_name": "Superfocus",
+  "description": "Personal Life, Health & Creative OS — 90-day Goals Compass, unified Daily Habits, Fitbit sync, and AI Coach.",
   "start_url": ".",
   "scope": ".",
   "display": "standalone",
-  "background_color": "#F6F4EF",
+  "background_color": "#F5F6F8",
   "theme_color": "#0F766E",
   "icons": [
     {
