@@ -3,7 +3,7 @@
 // 2. Freshness is a separate background diff: read cached.clone().text() BEFORE respondWith().
 // 3. Every launched shell asset is precached and versioned together.
 
-const CACHE_NAME = 'questos-shell-2027-v4';
+const CACHE_NAME = 'questos-shell-2027-v5';
 
 const PRECACHE_URLS = [
   './',

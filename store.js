@@ -212,6 +212,7 @@ export function createDefaultData() {
     goals: defaultPersonalGoals(quarter),
     habitDefs: defaultHabitDefs(),
     dailyLogs: {},
+    coachMemory: [],
     reviews: { weekly: {}, monthly: {}, quarterly: {} },
     weeklyReviews: {},
     archivedQuarters: []
@@ -292,6 +293,7 @@ export function migrateData(raw) {
   const base = raw && typeof raw === 'object' ? structuredClone(raw) : createDefaultData();
   if (!base.profile) base.profile = createDefaultData().profile;
   if (!base.dailyLogs) base.dailyLogs = {};
+  if (!Array.isArray(base.coachMemory)) base.coachMemory = [];
   if (!Array.isArray(base.archivedQuarters)) base.archivedQuarters = [];
   if (!base.reviews) {
     base.reviews = {
@@ -452,6 +454,44 @@ export function computeMetrics(data, now = new Date()) {
   };
 }
 
+// Compact 90-day weekly rollup (~150 tokens total) for Monthly/Quarterly Coach reviews
+export function computeQuarterWeeklyRollup(data, now = new Date()) {
+  const startStr = data.profile?.quarterStart || `${now.getFullYear()}-01-01`;
+  const [sy, sm, sd] = startStr.split('-').map(Number);
+  const startMs = new Date(sy, (sm || 1) - 1, sd || 1).getTime();
+  const buckets = new Map();
+
+  for (const dk of Object.keys(data.dailyLogs || {}).sort()) {
+    const dt = parseDateKey(dk);
+    const diffDays = Math.floor((dt.getTime() - startMs) / 86400000);
+    if (diffDays < 0 || diffDays > 95) continue;
+    const wkIdx = Math.min(12, Math.floor(diffDays / 7) + 1);
+    const wkKey = `W${wkIdx}`;
+    if (!buckets.has(wkKey)) {
+      buckets.set(wkKey, { week: wkKey, days: 0, weights: [], workouts: 0, steps: [], sleepLogged: 0, sleepHits: 0 });
+    }
+    const b = buckets.get(wkKey);
+    const l = data.dailyLogs[dk];
+    b.days += 1;
+    if (typeof l.weightKg === 'number' && l.weightKg > 20) b.weights.push(l.weightKg);
+    if (hasWorkout(l)) b.workouts += 1;
+    if (typeof l.steps === 'number' && l.steps > 0) b.steps.push(l.steps);
+    if (l.bedOnTime || l.sleepBedtime || l.sleepExcuse) {
+      b.sleepLogged += 1;
+      if (l.bedOnTime) b.sleepHits += 1;
+    }
+  }
+
+  return Array.from(buckets.values()).map((b) => ({
+    week: b.week,
+    daysLogged: b.days,
+    avgWeightKg: b.weights.length ? Math.round((b.weights.reduce((a, c) => a + c, 0) / b.weights.length) * 10) / 10 : null,
+    workouts: b.workouts,
+    avgSteps: b.steps.length ? Math.round(b.steps.reduce((a, c) => a + c, 0) / b.steps.length) : 0,
+    sleepPct: b.sleepLogged ? Math.round((b.sleepHits / b.sleepLogged) * 100) : null
+  }));
+}
+
 // Deterministic local proactive recommendation (augmented if Coach has one)
 export function getProactiveRecommendation(data, metrics = computeMetrics(data)) {
   const cutoff = data.profile?.bedtimeCutoff || '22:45';
@@ -577,6 +617,11 @@ export function applyProposedAction(data, action) {
     if ('q1TargetWeightKg' in action.patch && !('targetWeightKg' in action.patch)) {
       data.profile.targetWeightKg = action.patch.q1TargetWeightKg;
     }
+  } else if (action.type === 'update_memory' && Array.isArray(action.bullets)) {
+    data.coachMemory = action.bullets
+      .map((b) => String(b || '').trim())
+      .filter(Boolean)
+      .slice(0, 8);
   } else if (action.type === 'save_review' && action.cadence && action.summary) {
     if (!data.reviews) data.reviews = { weekly: {}, monthly: {}, quarterly: {} };
     const cad = ['weekly', 'monthly', 'quarterly'].includes(action.cadence) ? action.cadence : 'weekly';

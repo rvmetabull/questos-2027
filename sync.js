@@ -92,12 +92,15 @@ export function mergeData(local, remote) {
   }
   base.dailyLogs = mergedLogs;
 
-  // Preserve newer goals/habitDefs if remote only had v1 from Apps Script bridge
+  // Preserve newer goals/habitDefs/coachMemory if remote only had v1 from Apps Script bridge
   if (!Array.isArray(base.goals) && Array.isArray(other.goals)) {
     base.goals = structuredClone(other.goals);
   }
   if (!Array.isArray(base.habitDefs) && Array.isArray(other.habitDefs)) {
     base.habitDefs = structuredClone(other.habitDefs);
+  }
+  if ((!Array.isArray(base.coachMemory) || !base.coachMemory.length) && Array.isArray(other.coachMemory) && other.coachMemory.length) {
+    base.coachMemory = structuredClone(other.coachMemory);
   }
 
   // Merge reviews across weekly / monthly / quarterly

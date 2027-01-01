@@ -33,6 +33,7 @@ import {
 import {
   AI_PRESETS,
   buildClipboardPrompt,
+  compactCoachChat,
   fetchAvailableModels,
   isAIConfigured,
   loadAIConfig,
@@ -588,14 +589,26 @@ function renderCoach() {
   const m = computeMetrics(data);
   const steps = Number(todayLog.steps) || 0;
   const wk = getWorkoutLabel(todayLog);
-  const pulseText = `${steps ? steps.toLocaleString() + ' steps' : '0 steps'}${wk !== 'None' ? ', ' + wk : ''}, ${m.latestWeight.toFixed(1)} kg, and ${m.habitsDoneToday}/${m.activeHabitCount} habits done today. Dictate an update or tap a quick review below.`;
+  const hr = new Date().getHours();
+  const isLateNight = hr < 5;
+  const msgCount = (coachLocal.messages || []).length;
+  const memCount = (data.coachMemory || []).length;
+  const pulseText = isLateNight
+    ? `It's past midnight (${String(hr).padStart(2, '0')}:${String(new Date().getMinutes()).padStart(2, '0')}). Latest weight: ${m.latestWeight.toFixed(1)} kg · ${m.workoutsWeek}/${m.wkTarget} workouts this week. Wrap up and get to sleep, or dictate a quick update below.`
+    : `${steps ? steps.toLocaleString() + ' steps' : '0 steps'}${wk !== 'None' ? ', ' + wk : ''}, ${m.latestWeight.toFixed(1)} kg, and ${m.habitsDoneToday}/${m.activeHabitCount} habits done today. Dictate an update or tap a review chip below.`;
 
   return `
     <div class="coach-wrap">
       <div class="chat-stream">
-        <!-- Automatic Daily Pulse -->
+        <!-- Automatic Daily Pulse + Compact / New Chat control -->
         <div class="chat-bubble coach">
-          <div class="text-xs" style="font-weight:700;color:var(--accent-fg);margin-bottom:4px;">Daily Pulse · ${esc(fmtShortDate(dateKey()))}</div>
+          <div class="row-between" style="margin-bottom:4px;">
+            <span class="text-xs" style="font-weight:700;color:var(--accent-fg);">Daily Pulse · ${esc(fmtShortDate(dateKey()))}</span>
+            <div class="row-gap" style="gap:4px;">
+              ${memCount ? `<span class="text-xs muted" title="${esc((data.coachMemory || []).join(' • '))}">${memCount} mem</span>` : ''}
+              ${msgCount > 0 ? `<button type="button" class="btn-ghost" id="btn-compact-chat" style="padding:1px 6px;" ${ui.coachBusy ? 'disabled' : ''}>${msgCount >= 12 ? 'Compact Now' : 'Compact'}</button>` : ''}
+            </div>
+          </div>
           <p>${esc(pulseText)}</p>
         </div>
 
@@ -817,6 +830,11 @@ function bindMainEvents() {
   if (manageHabitsBtn) manageHabitsBtn.addEventListener('click', openHabitDialog);
 
   // Coach events
+  const compactBtn = root.querySelector('#btn-compact-chat');
+  if (compactBtn) {
+    compactBtn.addEventListener('click', handleCompactChat);
+  }
+
   const openAiSetBtn = root.querySelector('#coach-open-ai-settings');
   if (openAiSetBtn) openAiSetBtn.addEventListener('click', () => openSettingsDialog('ai'));
 
@@ -919,6 +937,46 @@ async function submitCoachMessage(userText) {
     await persistCoachLocal();
     render();
     main.scrollTop = main.scrollHeight;
+  }
+}
+
+async function handleCompactChat() {
+  if (ui.coachBusy) return;
+  const msgs = coachLocal.messages || [];
+  if (!msgs.length) return;
+
+  if (!isAIConfigured()) {
+    coachLocal.messages = [];
+    await persistCoachLocal();
+    render();
+    return;
+  }
+
+  ui.coachBusy = true;
+  render();
+  try {
+    const res = await compactCoachChat(data, msgs);
+    data.coachMemory = res.bullets;
+    coachLocal.messages = [{
+      id: 'cmp_' + Date.now(),
+      role: 'coach',
+      text: `✓ ${res.summary} Thread reset — fresh context ready.`,
+      actions: [],
+      status: 'pending'
+    }];
+    await Promise.all([persistLocal(true), persistCoachLocal()]);
+  } catch (err) {
+    coachLocal.messages.push({
+      id: 'err_' + Date.now(),
+      role: 'coach',
+      text: `Could not compact with AI (${err.message}).`,
+      actions: [],
+      status: 'pending'
+    });
+    await persistCoachLocal();
+  } finally {
+    ui.coachBusy = false;
+    render();
   }
 }
 

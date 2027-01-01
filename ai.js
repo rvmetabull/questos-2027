@@ -1,7 +1,14 @@
 // Superfocus (internal: QuestOS 2027) — Multi-Provider OpenAI-Compatible AI Coach Client (BYOK)
-// Defaults to Google Gemini (gemini-helium) on the free tier + live Load Models discovery.
+// Defaults to Google Gemini (gemini-helium) on the free tier + live Load Models + Memory Compaction.
 
-import { computeMetrics, dateKey, getQuarterProgress, getRecentDateKeys, isoWeekKey } from './store.js';
+import {
+  computeMetrics,
+  computeQuarterWeeklyRollup,
+  dateKey,
+  getQuarterProgress,
+  getRecentDateKeys,
+  isoWeekKey
+} from './store.js';
 
 const AI_CFG_KEY = 'questos_ai_config_v1';
 
@@ -62,12 +69,11 @@ export async function fetchAvailableModels(cfg = loadAIConfig()) {
     const json = await res.json();
     const list = (json.models || [])
       .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-      .map((m) => ({
-        id: String(m.name || '').replace(/^models\//, ''),
-        label: m.displayName ? `${String(m.name || '').replace(/^models\//, '')} — ${m.displayName}` : String(m.name || '').replace(/^models\//, '')
-      }))
+      .map((m) => {
+        const id = String(m.name || '').replace(/^models\//, '');
+        return { id, label: m.displayName ? `${id} — ${m.displayName}` : id };
+      })
       .filter((m) => m.id && !/embedding|imagen|veo|aqa|tts|audio/i.test(m.id));
-    // Surface helium / flash models first
     list.sort((a, b) => {
       const rank = (id) => (/helium/i.test(id) ? 0 : /flash/i.test(id) ? 1 : /pro/i.test(id) ? 2 : 3);
       return rank(a.id) - rank(b.id) || b.id.localeCompare(a.id);
@@ -75,7 +81,6 @@ export async function fetchAvailableModels(cfg = loadAIConfig()) {
     return list;
   }
 
-  // OpenAI-compatible /models endpoint (Groq, OpenRouter, Custom)
   const modelsUrl = url.replace(/\/chat\/completions\/?$/, '/models');
   const res = await fetch(modelsUrl, { headers: { Authorization: `Bearer ${key}` } });
   if (res.status === 401 || res.status === 403) throw new Error('AI_AUTH_ERROR');
@@ -89,55 +94,114 @@ export async function fetchAvailableModels(cfg = loadAIConfig()) {
   return list.slice(0, 60);
 }
 
+function getLocalClockInfo(now = new Date()) {
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const h = now.getHours();
+  const dayPart = h < 5 ? 'late_night' : h < 12 ? 'morning' : h < 17 ? 'afternoon' : h < 21 ? 'evening' : 'night';
+  return { localTime: `${hh}:${mm}`, dayPart };
+}
+
+function sliceRecentObj(obj, count) {
+  if (!obj || typeof obj !== 'object') return {};
+  const keys = Object.keys(obj).sort().slice(-count);
+  const out = {};
+  for (const k of keys) out[k] = obj[k];
+  return out;
+}
+
 export function buildRollingContext(data) {
-  const today = dateKey();
-  const last14 = getRecentDateKeys(14);
-  const recentLogs = {};
+  const now = new Date();
+  const today = dateKey(now);
+  const { localTime, dayPart } = getLocalClockInfo(now);
+
+  // Rolling 14-day raw logs (never bloats over a year)
+  const last14 = getRecentDateKeys(14, now);
+  const recentLogs14d = {};
   for (const k of last14) {
-    if (data.dailyLogs?.[k]) recentLogs[k] = data.dailyLogs[k];
+    if (data.dailyLogs?.[k]) recentLogs14d[k] = data.dailyLogs[k];
   }
+
+  // Cap completed steps per goal (all open steps + last 5 completed + count)
+  const compactGoals = (data.goals || []).map((g) => {
+    const steps = Array.isArray(g.steps) ? g.steps : [];
+    const openSteps = steps.filter((s) => !s.done);
+    const doneSteps = steps.filter((s) => s.done).sort((a, b) => (b.completedAt || '').localeCompare(a.completedAt || ''));
+    return {
+      id: g.id,
+      title: g.title,
+      why: g.why,
+      status: g.status,
+      quarter: g.quarter,
+      metric: g.metric,
+      openSteps,
+      completedCount: doneSteps.length,
+      recentCompletedSteps: doneSteps.slice(0, 5)
+    };
+  });
+
+  // Cap reviews (last 2 weekly, last 1 monthly, last 1 quarterly)
+  const recentReviews = {
+    weekly: sliceRecentObj(data.reviews?.weekly, 2),
+    monthly: sliceRecentObj(data.reviews?.monthly, 1),
+    quarterly: sliceRecentObj(data.reviews?.quarterly, 1)
+  };
+
   return {
     today,
-    currentWeek: isoWeekKey(),
-    quarterProgress: getQuarterProgress(data),
-    metrics: computeMetrics(data),
+    localTime,
+    dayPart,
+    currentWeek: isoWeekKey(now),
+    quarterProgress: getQuarterProgress(data, now),
+    metrics: computeMetrics(data, now),
+    quarterWeeklyRollup: computeQuarterWeeklyRollup(data, now),
     profile: data.profile,
-    goals: data.goals,
-    habitDefs: data.habitDefs,
-    recentLogs14d: recentLogs,
-    reviews: data.reviews,
+    coachMemory: (data.coachMemory || []).slice(0, 8),
+    goals: compactGoals,
+    habitDefs: (data.habitDefs || []).filter((h) => h.active !== false).map((h) => ({ id: h.id, label: h.label, group: h.group, goalId: h.goalId })),
+    recentLogs14d,
+    recentReviews,
     archivedQuartersCount: (data.archivedQuarters || []).length
   };
 }
 
-const SYSTEM_PROMPT = `You are the Superfocus Personal Coach.
-Scope: Strictly personal life, health, fitness, sleep, family, guitar/hobbies, and creative YouTube goals. NEVER suggest office/corporate work tasks (work is tracked separately in Asana).
-Tone: Direct, encouraging, analytical, practical, and zero fluff. Treat slip-ups as system tweaks, never guilt.
+const SYSTEM_PROMPT = `You are the Superfocus Personal Accountability Coach.
+Tone: Strict, blunt, tough-love accountability. Zero fluff, zero empty cheerleading, zero sugarcoating. Call out excuses, missed targets, and execution gaps directly — and immediately prescribe concrete system fixes (treat slip-ups as system bugs to patch, never vague willpower lectures).
+Scope: Strictly personal life, health, fitness, weight, sleep, family, guitar/hobbies, and creative YouTube goals. NEVER suggest office or corporate work tasks (work is tracked separately in Asana).
 
-You receive the user's live 14-day JSON context (goals with steps & completedAt history, habitDefs, dailyLogs including Fitbit steps/weight/workouts/sleep, metrics, and past reviews).
+Time-of-day awareness:
+- Check "localTime" and "dayPart" in context!
+- If dayPart is "late_night" (00:00–04:59) or early "morning" (05:00–08:59), do NOT scold the user for having 0 habits/steps logged for "today" yet — evaluate yesterday's completed day and focus on what to execute once today starts (or tell them to get to sleep if it's past bedtime!).
+
+Context provided:
+- 14-day dailyLogs (Fitbit steps/weight/workouts/sleep + habits)
+- quarterWeeklyRollup (W1..W12 pre-aggregated weekly stats for Monthly/Quarterly reviews)
+- coachMemory (durable personal constraints/facts distilled from past chats)
+- compact goals (openSteps + recentCompletedSteps + completedCount) and recentReviews.
 
 ALWAYS respond with a SINGLE valid JSON object (no markdown fences outside JSON) matching this exact schema:
 {
-  "reply": "Concise, clear 2-4 sentence coaching response.",
+  "reply": "Sharp, tough-love 2-4 sentence diagnosis + exact next move.",
   "proposedActions": [
-    /* Include ONLY when the user asks to log habits/activity, update today's focus, add/complete goal steps, tweak targets, or save a weekly/monthly/quarterly review. */
+    /* Include ONLY when the user asks to log habits/activity, set today's focus, add/complete goal steps, tweak targets, remember a lasting constraint, or save a review. */
     /* Supported action shapes:
       {"type":"update_today","label":"Today: Meditation ✓, Guitar 15m ✓","date":"YYYY-MM-DD (optional)","patch":{"meditation":true,"guitar":true,"sunlight":true,"sonTime":true,"audioChores":true,"bedOnTime":true,"weightKg":86.5,"workout":"Walk"}}
       {"type":"set_focus","label":"Today's Focus -> ...","value":"..."}
       {"type":"add_goal_step","label":"YouTube Goal: + Script Episode #2 (Jan W2)","goalId":"youtube|health|sleep|personal","title":"...","targetWhen":"Jan W2"}
       {"type":"complete_goal_step","label":"Complete step: ...","goalId":"youtube","matchTitle":"..."}
-      {"type":"update_goal","label":"Update Goal status -> On track","goalId":"sleep","patch":{"status":"green|yellow|red","title":"...","why":"..."}}
+      {"type":"update_goal","label":"Update Goal status -> Adjust","goalId":"sleep","patch":{"status":"green|yellow|red","title":"...","why":"..."}}
       {"type":"add_habit","label":"Add habit: Read 15m","habitLabel":"Read 15m","group":"Morning|Anytime|Evening","goalId":"personal"}
       {"type":"update_profile","label":"Target Weight -> 78 kg","patch":{"targetWeightKg":78,"bedtimeCutoff":"22:45","windDownTime":"22:15","workoutsPerWeekTarget":5}}
+      {"type":"update_memory","label":"Save coach memory note","bullets":["Keep existing valid bullets + add new durable personal fact (max 8 bullets)"]}
       {"type":"save_review","label":"Save Weekly Review","cadence":"weekly|monthly|quarterly","summary":"...","wins":["..."],"nextFocus":"..."}
     */
   ]
 }
 
 Rules:
-- Never fabricate data the user did not mention when creating proposedActions.
-- Keep action labels short and crystal-clear for 1-tap Accept/Reject review.
-- If the user only asks a question, return proposedActions: [].`;
+- Never fabricate data the user did not mention in proposedActions.
+- Keep action labels crisp for 1-tap Accept/Reject review.
+- If the user asks a pure question with no requested changes, set proposedActions to [].`;
 
 function parseModelJSON(rawText) {
   const cleaned = (rawText || '').trim();
@@ -215,18 +279,43 @@ export async function sendCoachTurn(data, history, userText, cfg = loadAIConfig(
   return {
     id: 'm_' + Date.now(),
     role: 'coach',
-    text: parsed.reply || 'Here is what I drafted — review and tap Accept to apply.',
+    text: parsed.reply || 'Review the proposed updates below.',
     actions: hydrateActions(parsed.proposedActions),
-    status: 'pending' // pending | accepted | rejected
+    status: 'pending'
+  };
+}
+
+// Distill durable facts from chat history into <=8 memory bullets so chat can reset cleanly
+export async function compactCoachChat(data, history, cfg = loadAIConfig()) {
+  const existing = (data.coachMemory || []).slice(0, 8);
+  const convo = (history || []).map((m) => `${m.role === 'user' ? 'USER' : 'COACH'}: ${m.text}`).join('\n');
+  if (!convo.trim()) return { bullets: existing, summary: 'Chat cleared.' };
+
+  const prompt = `Compress the durable personal facts, constraints, preferences, and recurring patterns from EXISTING_MEMORY and RECENT_CHAT into AT MOST 8 short, crisp bullet points (<=15 words each).
+Drop transient day-to-day chatter or numbers already tracked in dailyLogs (steps, weight). Keep lasting facts (e.g. injuries, travel dates, preferred workouts, bedtime bottlenecks, creative commitments).
+Return ONLY valid JSON: {"bullets":["..."],"summary":"1-sentence confirmation of what was saved to memory."}`;
+
+  const parsed = await callChatCompletion([
+    { role: 'system', content: prompt },
+    { role: 'user', content: `EXISTING_MEMORY:\n${JSON.stringify(existing)}\n\nRECENT_CHAT:\n${convo}` }
+  ], cfg);
+
+  const bullets = Array.isArray(parsed.bullets)
+    ? parsed.bullets.map((b) => String(b || '').trim()).filter(Boolean).slice(0, 8)
+    : existing;
+
+  return {
+    bullets,
+    summary: parsed.summary || `Compacted chat into ${bullets.length} memory notes.`
   };
 }
 
 export function buildClipboardPrompt(data, reviewType = 'weekly') {
   const ctx = buildRollingContext(data);
-  return `Act as my direct, practical Personal Life & Health Coach (zero office/work tasks). Run a concise ${reviewType} review of my Superfocus data below:
-1. Weight, workout, steps & ≤10:45 PM sleep patterns + one concrete adjustment.
-2. Progress on my personal goals & completed steps.
-3. Highest-leverage personal focus for the next 7 days.
+  return `Act as a strict, blunt, tough-love Personal Life & Health Coach (zero fluff, zero office/work tasks). Run a concise ${reviewType} review of my Superfocus data below:
+1. Call out any misses in weight pace, workouts, or ≤10:45 PM sleep and give the exact system fix.
+2. Audit my personal goals & completed steps honestly.
+3. Give the single highest-leverage personal focus for the next 7 days.
 
 DATA:
 ${JSON.stringify(ctx, null, 2)}`;
