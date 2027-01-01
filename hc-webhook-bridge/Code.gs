@@ -1,37 +1,124 @@
 /**
- * QuestOS 2027 — HC Webhook -> Private GitHub data.json Bridge (Google Apps Script)
+ * QuestOS 2027 — Free 15-Minute Fitbit / Google Health API v4 -> Private GitHub data.json Sync
+ * (Also retains optional HC Webhook doPost support.)
  *
- * Receives JSON POST payloads from the official "HC Webhook" Android app (Google Play),
- * converts UTC timestamps to your local timezone (default: Asia/Kolkata), and merges
- * Sleep, Weight, Steps, Resting HR, and Workouts non-destructively into your private
- * QuestOS data.json repository on GitHub.
+ * Zero phone apps · Zero APK sideloading · $0 forever on Google Apps Script.
  *
  * Required Script Properties (Project Settings -> Script Properties):
- *   WEBHOOK_SECRET  - Any long random secret string (passed as ?secret=... in webhook URL)
- *   GH_OWNER        - Your GitHub username
- *   GH_REPO         - Your private QuestOS data repo name
- *   GH_TOKEN        - Fine-grained GitHub PAT (Contents: Read and write on data repo only)
+ *   WEBHOOK_SECRET        - Random secret string (used for ?secret=... and OAuth state)
+ *   GH_OWNER              - Your GitHub username
+ *   GH_REPO               - Your private QuestOS data repo name
+ *   GH_TOKEN              - Fine-grained GitHub PAT (Contents: Read & Write on data repo)
+ *   GHEALTH_CLIENT_ID     - Google Cloud OAuth 2.0 Web Client ID (Google Health API enabled)
+ *   GHEALTH_CLIENT_SECRET - Google Cloud OAuth 2.0 Web Client Secret
+ *   WEBAPP_URL            - Your deployed Apps Script Web App URL (https://script.google.com/macros/s/.../exec)
+ *
+ * Auto-populated after 1-click OAuth (?secret=...&action=auth):
+ *   GHEALTH_REFRESH_TOKEN - Stored automatically by Apps Script
  *
  * Optional Script Properties:
- *   GH_BRANCH       - Defaults to "main"
- *   GH_PATH         - Defaults to "data.json"
- *   TIMEZONE        - Defaults to "Asia/Kolkata"
+ *   GH_BRANCH             - Defaults to "main"
+ *   GH_PATH               - Defaults to "data.json"
+ *   TIMEZONE              - Defaults to "Asia/Kolkata"
+ *   LOOKBACK_DAYS         - Defaults to "3" (set up to "14" for backfill)
+ *
+ * Schedule:
+ *   In Apps Script -> Triggers -> Add Trigger:
+ *     Function: syncGoogleHealthNow | Event: Time-driven | Minutes timer | Every 15 minutes
  */
+
+var GHEALTH_SCOPES = [
+  'https://www.googleapis.com/auth/googlehealth.sleep.readonly',
+  'https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly',
+  'https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly'
+];
+
+// ---------- Web App Endpoints (Status, 1-Click OAuth, Manual Sync, Optional Webhook) ----------
 
 function doGet(e) {
   var cfg = getConfig_();
-  var secret = (e && e.parameter && e.parameter.secret) || '';
-  if (!cfg.secret || secret !== cfg.secret) {
+  var params = (e && e.parameter) || {};
+
+  // 1. OAuth 2.0 Callback from Google (?code=...&state=WEBHOOK_SECRET)
+  if (params.code) {
+    if (!cfg.secret || params.state !== cfg.secret) {
+      return htmlResponse_('<h2>Unauthorized OAuth state</h2><p>Secret mismatch. Retry ?secret=...&action=auth.</p>');
+    }
+    var tokenRes = exchangeAuthCode_(cfg, params.code);
+    if (!tokenRes.ok) {
+      return htmlResponse_('<h2>Google Health Auth Failed</h2><pre>' + escapeHtml_(tokenRes.error) + '</pre>');
+    }
+    var firstSync = syncGoogleHealthInternal_(7);
+    return htmlResponse_(
+      '<h2>QuestOS × Google Health Connected!</h2>' +
+      '<p>Refresh token saved securely in Script Properties.</p>' +
+      '<p><strong>First sync result:</strong></p>' +
+      '<pre>' + escapeHtml_(JSON.stringify(firstSync, null, 2)) + '</pre>' +
+      '<p>Now add a <strong>15-minute Time-driven Trigger</strong> for <code>syncGoogleHealthNow</code> in Apps Script.</p>'
+    );
+  }
+
+  if (params.error) {
+    return htmlResponse_('<h2>Google OAuth Error</h2><pre>' + escapeHtml_(params.error) + '</pre>');
+  }
+
+  // All other GET actions require ?secret=WEBHOOK_SECRET
+  if (!cfg.secret || params.secret !== cfg.secret) {
     return jsonResponse_({ ok: false, error: 'Unauthorized' });
   }
+
+  var action = String(params.action || 'status').toLowerCase();
+
+  // 2. Start Google Health OAuth Flow (?secret=...&action=auth)
+  if (action === 'auth') {
+    if (!cfg.ghClientId || !cfg.ghClientSecret || !cfg.webAppUrl) {
+      return jsonResponse_({
+        ok: false,
+        error: 'Set GHEALTH_CLIENT_ID, GHEALTH_CLIENT_SECRET, and WEBAPP_URL in Script Properties first.'
+      });
+    }
+    var authUrl = buildGoogleAuthUrl_(cfg);
+    return htmlResponse_(
+      '<h2>Connect Fitbit / Google Health</h2>' +
+      '<p>Click below to authorize read-only access (Sleep, Weight, Steps, Resting HR, Exercise):</p>' +
+      '<p><a href="' + escapeHtml_(authUrl) + '" style="display:inline-block;padding:12px 20px;background:#0f766e;color:#fff;border-radius:8px;text-decoration:none;font-weight:bold;">Authorize Google Health API</a></p>' +
+      '<p style="color:#666;font-size:12px;">If Google shows an "unverified app" screen for your personal project, click <strong>Advanced → Go to QuestOS</strong>.</p>'
+    );
+  }
+
+  // 3. Run Manual Sync (?secret=...&action=sync&days=7)
+  if (action === 'sync') {
+    var days = parseInt(params.days, 10) || 7;
+    return jsonResponse_(syncGoogleHealthInternal_(Math.min(Math.max(days, 1), 30)));
+  }
+
+  // 4. Default health status check
   return jsonResponse_({
     ok: true,
-    service: 'QuestOS HC Webhook Bridge',
+    service: 'QuestOS Google Health v4 Sync Bridge',
     timezone: cfg.timezone,
-    target: cfg.owner && cfg.repo ? cfg.owner + '/' + cfg.repo + '/' + cfg.path : 'unconfigured'
+    target: cfg.owner && cfg.repo ? cfg.owner + '/' + cfg.repo + '/' + cfg.path : 'unconfigured',
+    googleHealthConfigured: Boolean(cfg.ghClientId && cfg.ghClientSecret && cfg.webAppUrl),
+    googleHealthAuthorized: Boolean(cfg.ghRefreshToken)
   });
 }
 
+/**
+ * Attach this function to a 15-minute Time-driven Trigger in Apps Script!
+ */
+function syncGoogleHealthNow() {
+  var cfg = getConfig_();
+  var res = syncGoogleHealthInternal_(cfg.lookbackDays);
+  Logger.log(JSON.stringify(res));
+  if (!res.ok) {
+    throw new Error(res.error || 'Google Health sync failed');
+  }
+  return res;
+}
+
+/**
+ * Optional: still accepts HC Webhook POST payloads if ever used.
+ */
 function doPost(e) {
   var lock = LockService.getScriptLock();
   try {
@@ -43,58 +130,15 @@ function doPost(e) {
     if (!cfg.owner || !cfg.repo || !cfg.token) {
       return jsonResponse_({ ok: false, error: 'Missing GH_OWNER, GH_REPO, or GH_TOKEN in Script Properties' });
     }
-
     var raw = (e && e.postData && e.postData.contents) || '';
-    if (!raw) {
-      return jsonResponse_({ ok: false, error: 'Empty POST body' });
-    }
+    if (!raw) return jsonResponse_({ ok: false, error: 'Empty POST body' });
 
     var payload = JSON.parse(raw);
-    // Support both direct HC Webhook JSON and wrapped { body: { ... } }
     if (payload && payload.body && typeof payload.body === 'object' && !Array.isArray(payload.body)) {
       payload = payload.body;
     }
-
-    var snapshots = extractDailySnapshots_(payload, cfg.timezone);
-    if (!snapshots.length) {
-      return jsonResponse_({ ok: true, updatedDays: 0, message: 'No supported QuestOS metrics in payload' });
-    }
-
-    lock.waitLock(25000);
-    var nowIso = new Date().toISOString();
-
-    for (var attempt = 1; attempt <= 2; attempt++) {
-      var remote = githubGetFile_(cfg);
-      if (remote.error) {
-        return jsonResponse_({ ok: false, error: remote.error });
-      }
-
-      var merged = mergeSnapshotsIntoQuestOS_(remote.data, snapshots, nowIso);
-      if (!merged.changed) {
-        return jsonResponse_({
-          ok: true,
-          updatedDays: 0,
-          message: 'Already up to date',
-          summary: merged.summary
-        });
-      }
-
-      var todayStr = formatDateInTz_(new Date(), cfg.timezone, 'yyyy-MM-dd');
-      var putRes = githubPutFile_(cfg, merged.data, remote.sha, 'sync(health): HC Webhook update (' + todayStr + ')');
-      if (putRes.ok) {
-        return jsonResponse_({
-          ok: true,
-          updatedDays: merged.updatedDays,
-          summary: merged.summary
-        });
-      }
-      if (putRes.statusCode === 409 && attempt === 1) {
-        continue; // Auto-retry once on concurrent PWA edit
-      }
-      return jsonResponse_({ ok: false, error: putRes.error || ('GitHub PUT failed: ' + putRes.statusCode) });
-    }
-
-    return jsonResponse_({ ok: false, error: 'Sync conflict persisted after retry' });
+    var snapshots = extractHcWebhookSnapshots_(payload, cfg.timezone);
+    return jsonResponse_(commitSnapshotsToGitHub_(cfg, snapshots, lock, 'sync(health): HC Webhook update'));
   } catch (err) {
     return jsonResponse_({ ok: false, error: String(err && err.message ? err.message : err) });
   } finally {
@@ -102,152 +146,308 @@ function doPost(e) {
   }
 }
 
-// ---------- HC Webhook Payload Parsing ----------
+// ---------- Google Health API v4 Sync Engine ----------
 
-function extractDailySnapshots_(payload, tz) {
-  var byDate = {};
+function syncGoogleHealthInternal_(lookbackDays) {
+  var lock = LockService.getScriptLock();
+  try {
+    var cfg = getConfig_();
+    if (!cfg.owner || !cfg.repo || !cfg.token) {
+      return { ok: false, error: 'Missing GH_OWNER, GH_REPO, or GH_TOKEN in Script Properties.' };
+    }
+    if (!cfg.ghClientId || !cfg.ghClientSecret || !cfg.ghRefreshToken) {
+      return { ok: false, error: 'Google Health not authorized yet. Open WEBAPP_URL?secret=...&action=auth' };
+    }
 
-  function getDay(dateKey) {
-    if (!byDate[dateKey]) byDate[dateKey] = { date: dateKey };
-    return byDate[dateKey];
+    var tokenRes = refreshAccessToken_(cfg);
+    if (!tokenRes.ok) {
+      return { ok: false, error: 'OAuth refresh failed: ' + tokenRes.error };
+    }
+    var accessToken = tokenRes.accessToken;
+
+    var days = Math.min(Math.max(Number(lookbackDays) || 3, 1), 30);
+    var now = new Date();
+    var startDate = new Date(now.getTime() - (days - 1) * 86400000);
+    var tomorrowDate = new Date(now.getTime() + 86400000);
+
+    var startStr = formatDateInTz_(startDate, cfg.timezone, 'yyyy-MM-dd');
+    var endExclusiveStr = formatDateInTz_(tomorrowDate, cfg.timezone, 'yyyy-MM-dd');
+
+    var byDate = {};
+    var errors = [];
+
+    function getDay(dateKey) {
+      if (!byDate[dateKey]) byDate[dateKey] = { date: dateKey };
+      return byDate[dateKey];
+    }
+
+    // 1. Steps via dailyRollUp (reconciled daily totals in civil time)
+    try {
+      var stepsBody = {
+        range: {
+          start: { date: parseYmdParts_(startStr), time: { hours: 0, minutes: 0, seconds: 0, nanos: 0 } },
+          end: { date: parseYmdParts_(endExclusiveStr), time: { hours: 0, minutes: 0, seconds: 0, nanos: 0 } }
+        },
+        windowSizeDays: 1,
+        dataSourceFamily: 'users/me/dataSourceFamilies/all-sources'
+      };
+      var stepsRes = ghealthFetch_(accessToken, 'POST', '/users/me/dataTypes/steps/dataPoints:dailyRollUp', stepsBody);
+      (stepsRes.rollupDataPoints || []).forEach(function (pt) {
+        var dateObj = (pt.civilStartTime && pt.civilStartTime.date) || (pt.start && pt.start.date);
+        var count = pt.steps && pt.steps.countSum ? parseInt(pt.steps.countSum, 10) : 0;
+        if (dateObj && count > 0) {
+          var dk = ymdObjToStr_(dateObj);
+          var day = getDay(dk);
+          if (!day.steps || count > day.steps) day.steps = count;
+        }
+      });
+    } catch (e1) { errors.push('steps: ' + e1.message); }
+
+    // 2. Sleep via reconcile (prefers mainSleep, handles civil_end_time)
+    try {
+      var sleepFilter = 'sleep.interval.civil_end_time >= "' + startStr + '" AND sleep.interval.civil_end_time < "' + endExclusiveStr + '"';
+      var sleepPts = ghealthListAll_(accessToken, '/users/me/dataTypes/sleep/dataPoints:reconcile', sleepFilter, 25);
+      var bestSleepMeta = {};
+      sleepPts.forEach(function (dp) {
+        var s = dp.sleep;
+        if (!s || !s.interval) return;
+        var isMain = Boolean(s.metadata && s.metadata.mainSleep);
+        var isNap = Boolean(s.metadata && s.metadata.nap);
+        if (isNap && !isMain) return;
+
+        var startMs = s.interval.startTime ? new Date(s.interval.startTime).getTime() : NaN;
+        var endMs = s.interval.endTime ? new Date(s.interval.endTime).getTime() : NaN;
+        var minsAsleep = s.summary && s.summary.minutesAsleep ? parseInt(s.summary.minutesAsleep, 10) : 0;
+        var minsPeriod = s.summary && s.summary.minutesInSleepPeriod ? parseInt(s.summary.minutesInSleepPeriod, 10) : 0;
+        var durationMins = minsAsleep || minsPeriod || (!isNaN(startMs) && !isNaN(endMs) ? Math.round((endMs - startMs) / 60000) : 0);
+        if (durationMins < 60) return;
+
+        var wakeDateKey = civilDateOrFormat_(s.interval.civilEndTime, s.interval.endTime, cfg.timezone);
+        if (!wakeDateKey) return;
+
+        var prev = bestSleepMeta[wakeDateKey];
+        var shouldReplace = !prev || (isMain && !prev.isMain) || (isMain === prev.isMain && durationMins > prev.durationMins);
+        if (shouldReplace) {
+          bestSleepMeta[wakeDateKey] = { isMain: isMain, durationMins: durationMins };
+          var day = getDay(wakeDateKey);
+          day.sleepBedtime = civilTimeOrFormat_(s.interval.civilStartTime, s.interval.startTime, cfg.timezone);
+          day.sleepWakeTime = civilTimeOrFormat_(s.interval.civilEndTime, s.interval.endTime, cfg.timezone);
+          day.sleepHours = round1_(durationMins / 60);
+        }
+      });
+    } catch (e2) { errors.push('sleep: ' + e2.message); }
+
+    // 3. Weight (weightGrams -> kg)
+    try {
+      var weightFilter = 'weight.sample_time.civil_time >= "' + startStr + '" AND weight.sample_time.civil_time < "' + endExclusiveStr + '"';
+      var weightPts = ghealthListAll_(accessToken, '/users/me/dataTypes/weight/dataPoints', weightFilter, 200);
+      var latestWeightTs = {};
+      weightPts.forEach(function (dp) {
+        var w = dp.weight;
+        if (!w || !w.sampleTime) return;
+        var grams = Number(w.weightGrams || 0);
+        var kg = grams / 1000;
+        if (!(kg >= 25 && kg <= 300)) return;
+        var dk = civilDateOrFormat_(w.sampleTime.civilTime, w.sampleTime.physicalTime, cfg.timezone);
+        if (!dk) return;
+        var ts = w.sampleTime.physicalTime ? new Date(w.sampleTime.physicalTime).getTime() : 0;
+        if (!latestWeightTs[dk] || ts >= latestWeightTs[dk]) {
+          latestWeightTs[dk] = ts;
+          getDay(dk).weightKg = round1_(kg);
+        }
+      });
+    } catch (e3) { errors.push('weight: ' + e3.message); }
+
+    // 4. Daily Resting Heart Rate
+    try {
+      var rhrFilter = 'daily_resting_heart_rate.date >= "' + startStr + '" AND daily_resting_heart_rate.date < "' + endExclusiveStr + '"';
+      var rhrPts = ghealthListAll_(accessToken, '/users/me/dataTypes/daily-resting-heart-rate/dataPoints', rhrFilter, 100);
+      rhrPts.forEach(function (dp) {
+        var r = dp.dailyRestingHeartRate;
+        if (!r || !r.date) return;
+        var bpm = parseInt(r.beatsPerMinute, 10);
+        if (bpm >= 30 && bpm <= 180) {
+          getDay(ymdObjToStr_(r.date)).restingHr = bpm;
+        }
+      });
+    } catch (e4) { errors.push('rhr: ' + e4.message); }
+
+    // 5. Exercise Sessions
+    try {
+      var exFilter = 'exercise.interval.civil_start_time >= "' + startStr + '" AND exercise.interval.civil_start_time < "' + endExclusiveStr + '"';
+      var exPts = ghealthListAll_(accessToken, '/users/me/dataTypes/exercise/dataPoints', exFilter, 25);
+      var typeSets = {};
+      exPts.forEach(function (dp) {
+        var ex = dp.exercise;
+        if (!ex || !ex.interval) return;
+        var dk = civilDateOrFormat_(ex.interval.civilStartTime, ex.interval.startTime, cfg.timezone);
+        if (!dk) return;
+
+        var mins = parseDurationSeconds_(ex.activeDuration) / 60;
+        if (!mins && ex.interval.startTime && ex.interval.endTime) {
+          mins = Math.max(0, (new Date(ex.interval.endTime).getTime() - new Date(ex.interval.startTime).getTime()) / 60000);
+        }
+        mins = Math.round(mins);
+        if (mins <= 0) return;
+
+        var day = getDay(dk);
+        day.workoutMins = (day.workoutMins || 0) + mins;
+        var label = mapExerciseType_(ex.exerciseType || ex.displayName);
+        if (!typeSets[dk]) typeSets[dk] = [];
+        if (typeSets[dk].indexOf(label) === -1) typeSets[dk].push(label);
+        day.workoutTypes = typeSets[dk].slice(0, 2).join(' + ');
+      });
+    } catch (e5) { errors.push('exercise: ' + e5.message); }
+
+    var snapshots = Object.keys(byDate).sort().map(function (k) { return byDate[k]; });
+    var commitRes = commitSnapshotsToGitHub_(cfg, snapshots, lock, 'sync(health): Google Health API v4 update');
+    if (errors.length) commitRes.warnings = errors;
+    return commitRes;
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  } finally {
+    try { lock.releaseLock(); } catch (_) {}
   }
-
-  // 1. Sleep: [{ session_end_time, duration_seconds, stages }]
-  // HC Webhook omits start_time, so bedtime = session_end_time - duration_seconds.
-  if (Array.isArray(payload.sleep)) {
-    var bestSleepSec = {};
-    payload.sleep.forEach(function (item) {
-      var endIso = item.session_end_time || item.end_time;
-      var durSec = Number(item.duration_seconds || 0);
-      if (!endIso || durSec < 3600) return; // Ignore sub-hour micro-naps
-
-      var endDate = new Date(endIso);
-      if (isNaN(endDate.getTime())) return;
-      var startDate = item.start_time ? new Date(item.start_time) : new Date(endDate.getTime() - durSec * 1000);
-
-      var wakeDateKey = formatDateInTz_(endDate, tz, 'yyyy-MM-dd');
-      if (!bestSleepSec[wakeDateKey] || durSec > bestSleepSec[wakeDateKey]) {
-        bestSleepSec[wakeDateKey] = durSec;
-        var day = getDay(wakeDateKey);
-        day.sleepBedtime = formatDateInTz_(startDate, tz, 'HH:mm');
-        day.sleepWakeTime = formatDateInTz_(endDate, tz, 'HH:mm');
-        day.sleepHours = round1_(durSec / 3600);
-      }
-    });
-  }
-
-  // 2. Weight: [{ kg, time }]
-  if (Array.isArray(payload.weight)) {
-    var latestWeightMs = {};
-    payload.weight.forEach(function (item) {
-      var kg = Number(item.kg);
-      if (!item.time || !(kg >= 25 && kg <= 300)) return;
-      var d = new Date(item.time);
-      if (isNaN(d.getTime())) return;
-      var dateKey = formatDateInTz_(d, tz, 'yyyy-MM-dd');
-      if (!latestWeightMs[dateKey] || d.getTime() >= latestWeightMs[dateKey]) {
-        latestWeightMs[dateKey] = d.getTime();
-        getDay(dateKey).weightKg = round1_(kg);
-      }
-    });
-  }
-
-  // 3. Steps: [{ count, start_time, end_time }]
-  if (Array.isArray(payload.steps)) {
-    payload.steps.forEach(function (item) {
-      var count = Math.round(Number(item.count || 0));
-      var refIso = item.start_time || item.end_time || item.time;
-      if (!refIso || count <= 0) return;
-      var d = new Date(refIso);
-      if (isNaN(d.getTime())) return;
-      var dateKey = formatDateInTz_(d, tz, 'yyyy-MM-dd');
-      var day = getDay(dateKey);
-      // HC Webhook sends daily total intervals; keep the highest total reported for that date
-      if (!day.steps || count > day.steps) {
-        day.steps = count;
-      }
-    });
-  }
-
-  // 4. Resting Heart Rate: [{ bpm, time }]
-  if (Array.isArray(payload.resting_heart_rate)) {
-    var latestRhrMs = {};
-    payload.resting_heart_rate.forEach(function (item) {
-      var bpm = Math.round(Number(item.bpm || 0));
-      if (!item.time || !(bpm >= 30 && bpm <= 180)) return;
-      var d = new Date(item.time);
-      if (isNaN(d.getTime())) return;
-      var dateKey = formatDateInTz_(d, tz, 'yyyy-MM-dd');
-      if (!latestRhrMs[dateKey] || d.getTime() >= latestRhrMs[dateKey]) {
-        latestRhrMs[dateKey] = d.getTime();
-        getDay(dateKey).restingHr = bpm;
-      }
-    });
-  }
-
-  // 5. Exercise Sessions: [{ type, start_time, end_time, duration_seconds }]
-  if (Array.isArray(payload.exercise_sessions)) {
-    var seenSessions = {};
-    var typeSets = {};
-    payload.exercise_sessions.forEach(function (item) {
-      var startIso = item.start_time || item.time;
-      if (!startIso) return;
-      var startDate = new Date(startIso);
-      if (isNaN(startDate.getTime())) return;
-
-      var durSec = Number(item.duration_seconds || 0);
-      if (!durSec && item.end_time) {
-        var endDate = new Date(item.end_time);
-        if (!isNaN(endDate.getTime())) durSec = Math.max(0, (endDate.getTime() - startDate.getTime()) / 1000);
-      }
-      var mins = Math.round(durSec / 60);
-      if (mins <= 0) return;
-
-      // Deduplicate identical start_time + type within the same batch
-      var dedupKey = startIso + '|' + (item.type || '');
-      if (seenSessions[dedupKey]) return;
-      seenSessions[dedupKey] = true;
-
-      var dateKey = formatDateInTz_(startDate, tz, 'yyyy-MM-dd');
-      var day = getDay(dateKey);
-      day.workoutMins = (day.workoutMins || 0) + mins;
-
-      var label = mapExerciseType_(item.type);
-      if (!typeSets[dateKey]) typeSets[dateKey] = [];
-      if (typeSets[dateKey].indexOf(label) === -1) typeSets[dateKey].push(label);
-      day.workoutTypes = typeSets[dateKey].slice(0, 2).join(' + ');
-    });
-  }
-
-  return Object.keys(byDate).sort().map(function (k) { return byDate[k]; });
 }
 
-function mapExerciseType_(rawType) {
-  var t = String(rawType || '').toUpperCase().replace(/^EXERCISE_TYPE_/, '');
-  if (t.indexOf('YOGA') !== -1) return 'Yoga';
-  if (t.indexOf('STRENGTH') !== -1 || t.indexOf('WEIGHT') !== -1) return 'Strength';
-  if (t.indexOf('CALISTHENICS') !== -1) return 'Resistance';
-  if (t.indexOf('HIIT') !== -1 || t.indexOf('HIGH_INTENSITY') !== -1) return 'HIIT';
-  if (t.indexOf('WALK') !== -1) return 'Walk';
-  if (t.indexOf('RUN') !== -1) return 'Run';
-  if (t.indexOf('BIK') !== -1 || t.indexOf('CYCL') !== -1) return 'Cycle';
-  if (t.indexOf('SWIM') !== -1) return 'Swim';
-  if (t.indexOf('STRETCH') !== -1 || t.indexOf('PILATES') !== -1) return 'Mobility';
-  if (t.indexOf('BADMINTON') !== -1 || t.indexOf('TENNIS') !== -1) return 'Racket';
-  return 'Workout';
+function ghealthListAll_(accessToken, path, filter, pageSize) {
+  var all = [];
+  var pageToken = '';
+  for (var page = 0; page < 5; page++) {
+    var qs = 'pageSize=' + pageSize + '&filter=' + encodeURIComponent(filter);
+    if (pageToken) qs += '&pageToken=' + encodeURIComponent(pageToken);
+    var res = ghealthFetch_(accessToken, 'GET', path + '?' + qs, null);
+    var pts = res.dataPoints || [];
+    for (var i = 0; i < pts.length; i++) all.push(pts[i]);
+    if (!res.nextPageToken) break;
+    pageToken = res.nextPageToken;
+  }
+  return all;
 }
 
-// ---------- Non-Destructive QuestOS Merger ----------
+function ghealthFetch_(accessToken, method, pathAndQuery, bodyObj) {
+  var url = 'https://health.googleapis.com/v4' + pathAndQuery;
+  var opts = {
+    method: method.toLowerCase(),
+    muteHttpExceptions: true,
+    headers: {
+      Authorization: 'Bearer ' + accessToken,
+      Accept: 'application/json'
+    }
+  };
+  if (bodyObj) {
+    opts.contentType = 'application/json';
+    opts.payload = JSON.stringify(bodyObj);
+  }
+  var res = UrlFetchApp.fetch(url, opts);
+  var code = res.getResponseCode();
+  var text = res.getContentText();
+  if (code < 200 || code >= 300) {
+    throw new Error('HTTP ' + code + ': ' + text.slice(0, 300));
+  }
+  return text ? JSON.parse(text) : {};
+}
+
+// ---------- Google OAuth 2.0 Helpers ----------
+
+function buildGoogleAuthUrl_(cfg) {
+  var query = [
+    'client_id=' + encodeURIComponent(cfg.ghClientId),
+    'redirect_uri=' + encodeURIComponent(cfg.webAppUrl),
+    'response_type=code',
+    'scope=' + encodeURIComponent(GHEALTH_SCOPES.join(' ')),
+    'access_type=offline',
+    'include_granted_scopes=true',
+    'state=' + encodeURIComponent(cfg.secret)
+  ].join('&');
+  return 'https://accounts.google.com/o/oauth2/v2/auth?' + query;
+}
+
+function exchangeAuthCode_(cfg, code) {
+  var res = UrlFetchApp.fetch('https://oauth2.googleapis.com/token', {
+    method: 'post',
+    muteHttpExceptions: true,
+    payload: {
+      code: code,
+      client_id: cfg.ghClientId,
+      client_secret: cfg.ghClientSecret,
+      redirect_uri: cfg.webAppUrl,
+      grant_type: 'authorization_code'
+    }
+  });
+  var status = res.getResponseCode();
+  var body = JSON.parse(res.getContentText() || '{}');
+  if (status < 200 || status >= 300 || !body.access_token) {
+    return { ok: false, error: res.getContentText() };
+  }
+  if (body.refresh_token) {
+    PropertiesService.getScriptProperties().setProperty('GHEALTH_REFRESH_TOKEN', body.refresh_token);
+  } else if (!cfg.ghRefreshToken) {
+    return {
+      ok: false,
+      error: 'Google did not return a refresh_token. Revoke previous consent at myaccount.google.com/permissions and retry ?action=auth.'
+    };
+  }
+  return { ok: true, accessToken: body.access_token };
+}
+
+function refreshAccessToken_(cfg) {
+  var res = UrlFetchApp.fetch('https://oauth2.googleapis.com/token', {
+    method: 'post',
+    muteHttpExceptions: true,
+    payload: {
+      client_id: cfg.ghClientId,
+      client_secret: cfg.ghClientSecret,
+      refresh_token: cfg.ghRefreshToken,
+      grant_type: 'refresh_token'
+    }
+  });
+  var status = res.getResponseCode();
+  var body = JSON.parse(res.getContentText() || '{}');
+  if (status < 200 || status >= 300 || !body.access_token) {
+    return { ok: false, error: res.getContentText() };
+  }
+  if (body.refresh_token) {
+    PropertiesService.getScriptProperties().setProperty('GHEALTH_REFRESH_TOKEN', body.refresh_token);
+  }
+  return { ok: true, accessToken: body.access_token };
+}
+
+// ---------- Commit & Non-Destructive QuestOS Merger ----------
+
+function commitSnapshotsToGitHub_(cfg, snapshots, lock, commitPrefix) {
+  if (!snapshots.length) {
+    return { ok: true, updatedDays: 0, message: 'No new health records in window' };
+  }
+  lock.waitLock(25000);
+  var nowIso = new Date().toISOString();
+
+  for (var attempt = 1; attempt <= 2; attempt++) {
+    var remote = githubGetFile_(cfg);
+    if (remote.error) return { ok: false, error: remote.error };
+
+    var merged = mergeSnapshotsIntoQuestOS_(remote.data, snapshots, nowIso);
+    if (!merged.changed) {
+      return { ok: true, updatedDays: 0, message: 'Already up to date', summary: merged.summary };
+    }
+
+    var todayStr = formatDateInTz_(new Date(), cfg.timezone, 'yyyy-MM-dd');
+    var putRes = githubPutFile_(cfg, merged.data, remote.sha, commitPrefix + ' (' + todayStr + ')');
+    if (putRes.ok) {
+      return { ok: true, updatedDays: merged.updatedDays, summary: merged.summary };
+    }
+    if (putRes.statusCode === 409 && attempt === 1) continue;
+    return { ok: false, error: putRes.error || ('GitHub PUT failed: ' + putRes.statusCode) };
+  }
+  return { ok: false, error: 'Sync conflict persisted after retry' };
+}
 
 function isBedtimeOnTime_(bedtimeHHmm, cutoffHHmm) {
   var bed = parseHHmm_(bedtimeHHmm);
   if (bed === null) return null;
   var cut = parseHHmm_(cutoffHHmm || '22:45');
   if (cut === null) cut = 22 * 60 + 45;
-
-  // Ignore daytime naps (06:00..17:59)
   if (bed >= 6 * 60 && bed < 18 * 60) return null;
-
   function shift(m) { return m >= 18 * 60 ? m - 18 * 60 : m + 6 * 60; }
   return shift(bed) <= shift(cut);
 }
@@ -318,7 +518,6 @@ function mergeSnapshotsIntoQuestOS_(data, snapshots, nowIso) {
     }
 
     if (typeof snap.steps === 'number' && snap.steps > 0) {
-      // Avoid overwriting a higher daily total if a partial sync arrives
       var targetSteps = Math.max(Number(log.steps || 0), snap.steps);
       if (log.steps !== targetSteps) {
         log.steps = targetSteps;
@@ -381,6 +580,76 @@ function mergeSnapshotsIntoQuestOS_(data, snapshots, nowIso) {
   };
 }
 
+// ---------- Optional HC Webhook Parser (kept for backward compatibility) ----------
+
+function extractHcWebhookSnapshots_(payload, tz) {
+  var byDate = {};
+  function getDay(dateKey) {
+    if (!byDate[dateKey]) byDate[dateKey] = { date: dateKey };
+    return byDate[dateKey];
+  }
+  if (Array.isArray(payload.sleep)) {
+    var bestSec = {};
+    payload.sleep.forEach(function (item) {
+      var endIso = item.session_end_time || item.end_time;
+      var durSec = Number(item.duration_seconds || 0);
+      if (!endIso || durSec < 3600) return;
+      var endDate = new Date(endIso);
+      if (isNaN(endDate.getTime())) return;
+      var startDate = item.start_time ? new Date(item.start_time) : new Date(endDate.getTime() - durSec * 1000);
+      var wakeKey = formatDateInTz_(endDate, tz, 'yyyy-MM-dd');
+      if (!bestSec[wakeKey] || durSec > bestSec[wakeKey]) {
+        bestSec[wakeKey] = durSec;
+        var day = getDay(wakeKey);
+        day.sleepBedtime = formatDateInTz_(startDate, tz, 'HH:mm');
+        day.sleepWakeTime = formatDateInTz_(endDate, tz, 'HH:mm');
+        day.sleepHours = round1_(durSec / 3600);
+      }
+    });
+  }
+  if (Array.isArray(payload.weight)) {
+    payload.weight.forEach(function (item) {
+      var kg = Number(item.kg);
+      if (!item.time || !(kg >= 25 && kg <= 300)) return;
+      var d = new Date(item.time);
+      if (!isNaN(d.getTime())) getDay(formatDateInTz_(d, tz, 'yyyy-MM-dd')).weightKg = round1_(kg);
+    });
+  }
+  if (Array.isArray(payload.steps)) {
+    payload.steps.forEach(function (item) {
+      var count = Math.round(Number(item.count || 0));
+      var refIso = item.start_time || item.end_time || item.time;
+      if (!refIso || count <= 0) return;
+      var d = new Date(refIso);
+      if (!isNaN(d.getTime())) {
+        var day = getDay(formatDateInTz_(d, tz, 'yyyy-MM-dd'));
+        if (!day.steps || count > day.steps) day.steps = count;
+      }
+    });
+  }
+  if (Array.isArray(payload.resting_heart_rate)) {
+    payload.resting_heart_rate.forEach(function (item) {
+      var bpm = Math.round(Number(item.bpm || 0));
+      if (!item.time || !(bpm >= 30 && bpm <= 180)) return;
+      var d = new Date(item.time);
+      if (!isNaN(d.getTime())) getDay(formatDateInTz_(d, tz, 'yyyy-MM-dd')).restingHr = bpm;
+    });
+  }
+  if (Array.isArray(payload.exercise_sessions)) {
+    payload.exercise_sessions.forEach(function (item) {
+      var startIso = item.start_time || item.time;
+      if (!startIso) return;
+      var d = new Date(startIso);
+      var mins = Math.round(Number(item.duration_seconds || 0) / 60);
+      if (isNaN(d.getTime()) || mins <= 0) return;
+      var day = getDay(formatDateInTz_(d, tz, 'yyyy-MM-dd'));
+      day.workoutMins = (day.workoutMins || 0) + mins;
+      day.workoutTypes = mapExerciseType_(item.type);
+    });
+  }
+  return Object.keys(byDate).sort().map(function (k) { return byDate[k]; });
+}
+
 // ---------- GitHub Contents API Helpers ----------
 
 function githubGetFile_(cfg) {
@@ -392,13 +661,11 @@ function githubGetFile_(cfg) {
       Authorization: 'Bearer ' + cfg.token,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'QuestOS-HC-Webhook-GAS/1.0'
+      'User-Agent': 'QuestOS-HealthSync-GAS/2.0'
     }
   });
   var code = res.getResponseCode();
-  if (code !== 200) {
-    return { error: 'GitHub GET failed (HTTP ' + code + ')' };
-  }
+  if (code !== 200) return { error: 'GitHub GET failed (HTTP ' + code + ')' };
   var obj = JSON.parse(res.getContentText());
   var rawB64 = String(obj.content || '').replace(/\s+/g, '');
   var decoded = Utilities.newBlob(Utilities.base64Decode(rawB64)).getDataAsString('UTF-8');
@@ -409,11 +676,7 @@ function githubPutFile_(cfg, dataObj, sha, message) {
   var url = 'https://api.github.com/repos/' + cfg.owner + '/' + cfg.repo + '/contents/' + cfg.path;
   var jsonStr = JSON.stringify(dataObj, null, 2) + '\n';
   var b64 = Utilities.base64Encode(Utilities.newBlob(jsonStr, 'application/json').getBytes());
-  var body = {
-    message: message,
-    content: b64,
-    branch: cfg.branch
-  };
+  var body = { message: message, content: b64, branch: cfg.branch };
   if (sha) body.sha = sha;
 
   var res = UrlFetchApp.fetch(url, {
@@ -425,7 +688,7 @@ function githubPutFile_(cfg, dataObj, sha, message) {
       Authorization: 'Bearer ' + cfg.token,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'QuestOS-HC-Webhook-GAS/1.0'
+      'User-Agent': 'QuestOS-HealthSync-GAS/2.0'
     }
   });
   var code = res.getResponseCode();
@@ -433,7 +696,7 @@ function githubPutFile_(cfg, dataObj, sha, message) {
   return { ok: false, statusCode: code, error: res.getContentText() };
 }
 
-// ---------- Utilities ----------
+// ---------- Formatting & Config Utilities ----------
 
 function getConfig_() {
   var p = PropertiesService.getScriptProperties();
@@ -444,18 +707,68 @@ function getConfig_() {
     branch: (p.getProperty('GH_BRANCH') || 'main').trim(),
     path: (p.getProperty('GH_PATH') || 'data.json').trim().replace(/^\/+/, ''),
     token: (p.getProperty('GH_TOKEN') || '').trim(),
-    timezone: (p.getProperty('TIMEZONE') || 'Asia/Kolkata').trim()
+    timezone: (p.getProperty('TIMEZONE') || 'Asia/Kolkata').trim(),
+    lookbackDays: parseInt(p.getProperty('LOOKBACK_DAYS') || '3', 10) || 3,
+    ghClientId: (p.getProperty('GHEALTH_CLIENT_ID') || '').trim(),
+    ghClientSecret: (p.getProperty('GHEALTH_CLIENT_SECRET') || '').trim(),
+    ghRefreshToken: (p.getProperty('GHEALTH_REFRESH_TOKEN') || '').trim(),
+    webAppUrl: (p.getProperty('WEBAPP_URL') || '').trim()
   };
 }
 
-function formatDateInTz_(dateObj, tz, pattern) {
-  return Utilities.formatDate(dateObj, tz || 'Asia/Kolkata', pattern);
+function mapExerciseType_(rawType) {
+  var t = String(rawType || '').toUpperCase().replace(/^EXERCISE_TYPE_/, '');
+  if (t.indexOf('YOGA') !== -1) return 'Yoga';
+  if (t.indexOf('STRENGTH') !== -1 || t.indexOf('WEIGHT') !== -1 || t.indexOf('BODY_WEIGHT') !== -1) return 'Strength';
+  if (t.indexOf('CALISTHENICS') !== -1 || t.indexOf('CORE') !== -1) return 'Resistance';
+  if (t.indexOf('HIIT') !== -1 || t.indexOf('CIRCUIT') !== -1 || t.indexOf('BOOTCAMP') !== -1) return 'HIIT';
+  if (t.indexOf('WALK') !== -1) return 'Walk';
+  if (t.indexOf('RUN') !== -1) return 'Run';
+  if (t.indexOf('BIK') !== -1 || t.indexOf('CYCL') !== -1) return 'Cycle';
+  if (t.indexOf('SWIM') !== -1) return 'Swim';
+  if (t.indexOf('STRETCH') !== -1 || t.indexOf('PILATES') !== -1) return 'Mobility';
+  if (t.indexOf('BADMINTON') !== -1 || t.indexOf('TENNIS') !== -1) return 'Racket';
+  return 'Workout';
 }
 
-function round1_(n) {
-  return Math.round(n * 10) / 10;
+function parseYmdParts_(ymd) {
+  var p = ymd.split('-');
+  return { year: parseInt(p[0], 10), month: parseInt(p[1], 10), day: parseInt(p[2], 10) };
 }
 
-function jsonResponse_(obj) {
-  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+function ymdObjToStr_(d) {
+  return d.year + '-' + pad2_(d.month) + '-' + pad2_(d.day);
+}
+
+function civilDateOrFormat_(civilObj, isoFallback, tz) {
+  if (civilObj && civilObj.date && civilObj.date.year) return ymdObjToStr_(civilObj.date);
+  if (!isoFallback) return '';
+  var d = new Date(isoFallback);
+  return isNaN(d.getTime()) ? '' : formatDateInTz_(d, tz, 'yyyy-MM-dd');
+}
+
+function civilTimeOrFormat_(civilObj, isoFallback, tz) {
+  if (civilObj && civilObj.time && typeof civilObj.time.hours === 'number') {
+    return pad2_(civilObj.time.hours) + ':' + pad2_(civilObj.time.minutes || 0);
+  }
+  if (!isoFallback) return '';
+  var d = new Date(isoFallback);
+  return isNaN(d.getTime()) ? '' : formatDateInTz_(d, tz, 'HH:mm');
+}
+
+function parseDurationSeconds_(durStr) {
+  if (!durStr) return 0;
+  var m = String(durStr).match(/^([0-9]+(?:\.[0-9]+)?)s$/);
+  return m ? parseFloat(m[1]) : 0;
+}
+
+function pad2_(n) { return (n < 10 ? '0' : '') + n; }
+function formatDateInTz_(dateObj, tz, pattern) { return Utilities.formatDate(dateObj, tz || 'Asia/Kolkata', pattern); }
+function round1_(n) { return Math.round(n * 10) / 10; }
+function escapeHtml_(s) { return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+function jsonResponse_(obj) { return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
+function htmlResponse_(html) {
+  return HtmlService.createHtmlOutput(
+    '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui,sans-serif;max-width:600px;margin:32px auto;padding:0 16px;color:#181c1b;">' + html + '</body>'
+  );
 }
