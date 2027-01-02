@@ -547,8 +547,7 @@ export function computeMetrics(data, now = new Date()) {
   const logs7 = last7.map((k) => ({ dk: k, log: data?.dailyLogs?.[k] })).filter((x) => Boolean(x.log));
 
   // Sleep consistency & duration over rolling 7 days
-  // Once any day in the last 7 days exists, past days without sleep count as misses unless today hasn't ended yet
-  const earliestKey = Object.keys(data?.dailyLogs || {}).filter(isValidDateKey).sort()[0];
+  // Only count days with an actual sleep signal so days without sleep tracking never falsely report "0/6 Off track"
   let sleepWindowDays = 0;
   let sleepHits = 0;
   const sleepHoursList = [];
@@ -558,9 +557,8 @@ export function computeMetrics(data, now = new Date()) {
     if (l && typeof l.sleepHours === 'number' && l.sleepHours > 0) {
       sleepHoursList.push(l.sleepHours);
     }
-    const hasSleepSignal = Boolean(l && (l.bedOnTime || l.sleepBedtime || l.sleepHours || l.sleepExcuse));
-    const isElapsedPastDay = Boolean(earliestKey && dk >= earliestKey && dk < todayStr);
-    if (hasSleepSignal || isElapsedPastDay) {
+    const hasSleepSignal = Boolean(l && (l.bedOnTime || l.bedOnTimeManual || l.sleepBedtime || l.sleepHours || l.sleepExcuse));
+    if (hasSleepSignal) {
       sleepWindowDays += 1;
       if (l?.bedOnTime) sleepHits += 1;
     }

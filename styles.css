@@ -333,10 +333,10 @@ html.is-standalone .install-banner { display: none !important; }
   overflow-y: auto;
   overscroll-behavior: contain;
   scroll-padding-bottom: calc(5.5rem + env(safe-area-inset-bottom, 0px));
-  padding: 14px max(env(safe-area-inset-right, 0px), 14px) calc(84px + env(safe-area-inset-bottom, 0px)) max(env(safe-area-inset-left, 0px), 14px);
+  padding: 16px max(env(safe-area-inset-right, 0px), 16px) calc(92px + env(safe-area-inset-bottom, 0px)) max(env(safe-area-inset-left, 0px), 16px);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
 }
 
 /* ---------- Floating 3-Tab Pill Navigation ---------- */
@@ -394,10 +394,10 @@ html.keyboard-open .app-main {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 14px;
+  padding: 16px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .card-rec {
@@ -411,17 +411,17 @@ html.keyboard-open .app-main {
 .tile-grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  gap: 10px;
 }
 
 .kpi-tile {
-  padding: 10px 11px;
-  border-radius: 13px;
+  padding: 12px 13px;
+  border-radius: 14px;
   background: var(--bg);
   border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
 }
 
 .kpi-tile-label {
@@ -787,12 +787,12 @@ button, input, select, textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 7px 10px;
-  border-radius: 11px;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
   background: var(--bg);
   border: 1px solid var(--border);
-  font-size: 0.8rem;
+  font-size: 0.82rem;
 }
 
 .step-check-btn {
@@ -856,8 +856,8 @@ button, input, select, textarea {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  min-block-size: 42px;
-  padding: 8px 12px;
+  min-block-size: 46px;
+  padding: 10px 13px;
   border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--bg);

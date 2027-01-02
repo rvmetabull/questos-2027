@@ -154,15 +154,41 @@ function sliceRecentObj(obj, count) {
   return out;
 }
 
+function compactDayLogForAI(l) {
+  if (!l || typeof l !== 'object') return null;
+  const out = {};
+  if (l.adventure) out.focus = l.adventure;
+  if (l.focusDone) out.focusDone = true;
+  if (typeof l.steps === 'number' && l.steps > 0) out.steps = l.steps;
+  if (typeof l.weightKg === 'number') out.wt = l.weightKg;
+  if (typeof l.restingHr === 'number') out.rhr = l.restingHr;
+  if (typeof l.sleepHours === 'number') out.sleepH = l.sleepHours;
+  if (l.sleepBedtime) out.bed = l.sleepBedtime;
+  if (l.bedOnTime) out.bedOk = true;
+  if (l.sleepExcuse) out.sleepNote = l.sleepExcuse;
+  if (l.workoutTypes || (l.workout && l.workout !== 'None')) {
+    out.workout = `${l.workoutTypes || l.workout}${l.workoutMins ? ` ${l.workoutMins}m` : ''}`;
+  }
+  const doneHabits = ['sunlight', 'meditation', 'sonTime', 'guitar', 'audioChores'].filter((k) => l[k] === true);
+  if (l.customHabits && typeof l.customHabits === 'object') {
+    for (const [k, v] of Object.entries(l.customHabits)) {
+      if (v === true) doneHabits.push(k);
+    }
+  }
+  if (doneHabits.length) out.done = doneHabits;
+  return Object.keys(out).length ? out : null;
+}
+
 export function buildRollingContext(data, now = new Date()) {
   const today = dateKey(now);
   const { localTime, dayPart } = getLocalClockInfo(now);
 
-  // Rolling 14-day raw logs (never bloats over a year)
-  const last14 = getRecentDateKeys(14, now);
-  const recentLogs14d = {};
-  for (const k of last14) {
-    if (data.dailyLogs?.[k]) recentLogs14d[k] = data.dailyLogs[k];
+  // Slim 7-day daily logs (strips internal sync timestamps & empty defaults -> ~85% fewer tokens / faster LLM!)
+  const last7 = getRecentDateKeys(7, now);
+  const recentLogs7d = {};
+  for (const k of last7) {
+    const slim = compactDayLogForAI(data.dailyLogs?.[k]);
+    if (slim) recentLogs7d[k] = slim;
   }
 
   // Cap completed steps per active goal (all open steps + last 5 completed + count)
@@ -206,7 +232,7 @@ export function buildRollingContext(data, now = new Date()) {
     habitDefs: (data.habitDefs || [])
       .filter((h) => h.active !== false)
       .map((h) => ({ id: h.id, label: h.label, group: h.group, goalId: h.goalId })),
-    recentLogs14d,
+    recentLogs7d,
     recentReviews,
     archivedQuartersCount: (data.archivedQuarters || []).length
   };

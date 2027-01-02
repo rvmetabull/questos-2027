@@ -503,7 +503,7 @@ function renderGoals() {
         </div>
 
         ${openSteps.length ? `
-          <div class="pane-stack" style="gap:6px;">
+          <div class="pane-stack" style="gap:8px;">
             ${openSteps.map((s) => `
               <div class="step-row">
                 <button type="button" class="step-check-btn" data-toggle-step="${esc(g.id)}|${esc(s.id)}" aria-label="Mark ${esc(s.title)} done">
@@ -553,10 +553,7 @@ function renderGoals() {
           <h2>${esc(data.profile?.quarter || '2027-Q1')} Compass</h2>
           <p class="text-xs muted tabular">${qp.startsInDays > 0 ? `Starts in ${qp.startsInDays}d` : `Day ${qp.dayNum} of ${qp.totalDays} · ${qp.daysLeft} days left`}</p>
         </div>
-        <div class="row-gap" style="gap:6px;">
-          <button type="button" class="btn-ghost" id="open-reviews-from-goals" style="border:1px solid var(--border);border-radius:999px;padding:3px 9px;">Reviews &amp; Memory</button>
-          <span class="pill ${overall.cls}"><span class="dot" style="background:${overall.dot};"></span>${overall.label}</span>
-        </div>
+        <span class="pill ${overall.cls}"><span class="dot" style="background:${overall.dot};"></span>${overall.label}</span>
       </div>
 
       ${renderCompassSVG(qp, m, rollup)}
@@ -587,6 +584,10 @@ function renderGoals() {
           <div class="kpi-tile-sub">Episodes ${esc((data.profile?.quarter || '2027-Q1').split('-')[1] || 'Q1')}</div>
         </div>
       </div>
+
+      <button type="button" class="btn btn-sm btn-full" id="open-reviews-from-goals" style="background:var(--bg);color:var(--accent-fg);">
+        Reviews &amp; Coach Memory
+      </button>
     </section>
 
     <!-- 2. Proactive Recommendation Card -->
