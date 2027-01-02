@@ -294,11 +294,14 @@
         <div class="field-label">
           <div class="row-between">
             <label for="ai-model">Model ID</label>
-            <button id="load-models-btn" type="button" class="btn btn-sm btn-soft">Load Models</button>
+            <div class="row-gap" style="gap:6px;">
+              <button id="ai-speed-test-btn" type="button" class="btn btn-sm">Speed Test</button>
+              <button id="load-models-btn" type="button" class="btn btn-sm btn-soft">Load Models</button>
+            </div>
           </div>
           <select id="ai-model-select" class="select" hidden aria-label="Choose discovered model"></select>
-          <input id="ai-model" class="input" type="text" required placeholder="gemini-helium" />
-          <span id="ai-models-hint" class="text-xs muted">Default: gemini-helium. Click Load Models to fetch live models for your key.</span>
+          <input id="ai-model" class="input" type="text" required placeholder="gemini-3.5-flash-lite" />
+          <span id="ai-models-hint" class="text-xs muted">Fastest free model: gemini-3.5-flash-lite. Tap Load Models or Speed Test.</span>
         </div>
         <label class="field-label" for="ai-url">Endpoint URL
           <input id="ai-url" class="input" type="url" required />

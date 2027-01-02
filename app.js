@@ -48,6 +48,7 @@ import {
   getEndpointHostname,
   isAIConfigured,
   loadAIConfig,
+  runAISpeedTest,
   saveAIConfig,
   sendCoachTurn
 } from './ai.js';
@@ -780,8 +781,9 @@ function renderCoach() {
 
         ${(coachLocal.messages || []).map((msg) => `
           <div class="chat-bubble ${msg.role === 'user' ? 'user' : 'coach'}">
-            ${msg.providerBadge ? `<div style="margin-bottom:4px;"><span class="pill st-accent">${esc(msg.providerBadge)}</span></div>` : ''}
+            ${msg.providerBadge ? `<div style="margin-bottom:5px;"><span class="pill st-accent">${esc(msg.providerBadge)}</span></div>` : ''}
             <p style="white-space:pre-wrap;">${esc(msg.text)}</p>
+            ${msg.role !== 'user' && msg.latencyMs ? `<div class="chat-meta">${esc(msg.modelUsed || 'Coach')} · ${(msg.latencyMs / 1000).toFixed(1)}s</div>` : ''}
             ${msg.actions && msg.actions.length ? `
               <div class="diff-box">
                 <div class="row-between text-xs">
@@ -808,6 +810,8 @@ function renderCoach() {
             ` : ''}
           </div>
         `).join('')}
+
+        ${ui.coachBusy ? `<div class="chat-bubble coach thinking">Coach is thinking…</div>` : ''}
 
         ${!aiReady ? `
           <div class="chat-bubble coach">
@@ -2037,6 +2041,30 @@ function wireStaticControls() {
 
   document.getElementById('ai-model-select').addEventListener('change', (e) => {
     document.getElementById('ai-model').value = e.target.value;
+    document.getElementById('ai-models-hint').textContent = `Selected ${e.target.value} — tap Save AI Settings below to apply.`;
+  });
+
+  document.getElementById('ai-speed-test-btn').addEventListener('click', async () => {
+    const hint = document.getElementById('ai-models-hint');
+    const activePresetBtn = document.querySelector('[data-ai-preset].btn-soft');
+    const tempCfg = {
+      provider: activePresetBtn ? activePresetBtn.dataset.aiPreset : 'gemini',
+      url: document.getElementById('ai-url').value.trim(),
+      model: document.getElementById('ai-model').value.trim(),
+      apiKey: document.getElementById('ai-key').value.trim(),
+      fallbackGroqKey: document.getElementById('ai-groq-fallback-key').value.trim()
+    };
+    hint.textContent = 'Running live speed test…';
+    try {
+      const results = await runAISpeedTest(tempCfg);
+      hint.textContent = results
+        .map((r) => (r.ok ? `${r.label}: ${(r.ms / 1000).toFixed(1)}s ✓` : `${r.label}: ${r.error} (${(r.ms / 1000).toFixed(1)}s)`))
+        .join(' · ');
+    } catch (err) {
+      hint.textContent = err.message === 'ENTER_API_KEY_FIRST'
+        ? 'Paste your API key above first.'
+        : `Speed test error: ${err.message}`;
+    }
   });
 
   document.getElementById('ai-settings-form').addEventListener('submit', (e) => {

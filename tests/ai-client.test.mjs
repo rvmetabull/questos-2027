@@ -5,6 +5,7 @@ import {
   compactCoachChat,
   fetchAvailableModels,
   parseModelJSON,
+  runAISpeedTest,
   sendCoachTurn
 } from '../ai.js';
 import { createDefaultData, migrateData } from '../store.js';
@@ -84,21 +85,66 @@ test('P1-5 & Roadmap #4: sendCoachTurn omits temperature on gemini-helium, passe
     });
 
     assert.equal(calls.length, 3);
-    // Primary Gemini Helium call uses temperature: 0.3 and omits response_format so OpenAI-compat doesn't stall
+    // Primary Gemini Helium call clamps reasoning_effort to minimal, caps max_tokens, and omits response_format
     assert.equal(calls[0].body.temperature, 0.3);
+    assert.equal(calls[0].body.reasoning_effort, 'minimal');
+    assert.equal(calls[0].body.max_tokens, 450);
     assert.equal('response_format' in calls[0].body, false);
-    // Second call auto-retries on fast gemini-3.5-flash-lite
+    // Second call auto-retries on fast gemini-3.5-flash-lite with reasoning_effort: 'none'
     assert.equal(calls[1].body.model, 'gemini-3.5-flash-lite');
+    assert.equal(calls[1].body.reasoning_effort, 'none');
     // Fallback Groq call sends response_format: json_object
     assert.deepEqual(calls[2].body.response_format, { type: 'json_object' });
     // History excludes err_99 and annotates accepted action
     assert.equal(calls[0].body.messages.some((m) => m.content.includes('transient')), false);
     assert.equal(calls[0].body.messages.some((m) => m.content.includes('[Actions accepted: Walk 30m]')), true);
 
-    // Fallback Groq call succeeded and badged the reply
+    // Fallback Groq call succeeded and badged the reply with model + latency metadata
     assert.equal(calls[2].url, AI_PRESETS.groq.url);
     assert.equal(reply.providerBadge, 'Groq fallback');
+    assert.equal(reply.modelUsed, AI_PRESETS.groq.model);
+    assert.equal(typeof reply.latencyMs, 'number');
     assert.equal(reply.text, 'Tough love from Groq backup.');
+  });
+});
+
+test('Perf & Resilience: reasoning_effort 400 auto-retries cleanly, quick Q&A uses slim fast context, and runAISpeedTest measures models', async () => {
+  const d = migrateData(createDefaultData());
+  const calls = [];
+
+  await withMockFetch(async (_url, init = {}) => {
+    const body = JSON.parse(init.body);
+    calls.push(body);
+    // Simulate a Gemini model returning 400 on reasoning_effort: 'none' -> client must auto-retry without reasoning_effort!
+    if (body.reasoning_effort === 'none') {
+      return new Response('INVALID_ARGUMENT: reasoning_effort not supported for this model', { status: 400 });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({ reply: 'Eat dinner by 8 PM.', proposedActions: [] }) } }]
+    }), { status: 200 });
+  }, async () => {
+    const reply = await sendCoachTurn(d, [], 'By what time dinner?', {
+      provider: 'gemini',
+      url: AI_PRESETS.gemini.url,
+      model: 'gemini-3.5-flash-lite',
+      apiKey: 'AQ.fast'
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].reasoning_effort, 'none');
+    assert.equal('reasoning_effort' in calls[1], false);
+    // Quick Q&A omits heavy quarterWeeklyRollup from system prompt
+    assert.equal(calls[0].messages[0].content.includes('quarterWeeklyRollup'), false);
+    assert.equal(reply.text, 'Eat dinner by 8 PM.');
+
+    const speedRes = await runAISpeedTest({
+      provider: 'gemini',
+      url: AI_PRESETS.gemini.url,
+      model: 'gemini-3.8-flash',
+      apiKey: 'AQ.fast'
+    });
+    assert.equal(speedRes.length, 2);
+    assert.equal(speedRes[0].ok, true);
+    assert.equal(speedRes[1].label, 'gemini-3.5-flash-lite');
   });
 });
 
