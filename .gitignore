@@ -1,0 +1,10 @@
+.DS_Store
+.env
+.env.*
+.idea/
+.vscode/
+node_modules/
+superfocus-backup-*.json
+superfocus-logs-*.csv
+questos-backup-*.json
+questos-logs-*.csv

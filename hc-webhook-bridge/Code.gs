@@ -1,30 +1,18 @@
 /**
- * QuestOS 2027 — Free 15-Minute Fitbit / Google Health API v4 -> Private GitHub data.json Sync
+ * Superfocus (internal: QuestOS 2027) — Hardened 15-Minute Fitbit / Google Health API v4 -> Private GitHub data.json Sync
  * (Also retains optional HC Webhook doPost support.)
  *
  * Zero phone apps · Zero APK sideloading · $0 forever on Google Apps Script.
  *
- * Required Script Properties (Project Settings -> Script Properties):
- *   WEBHOOK_SECRET        - Random secret string (used for ?secret=... and OAuth state)
- *   GH_OWNER              - Your GitHub username
- *   GH_REPO               - Your private QuestOS data repo name
- *   GH_TOKEN              - Fine-grained GitHub PAT (Contents: Read & Write on data repo)
- *   GHEALTH_CLIENT_ID     - Google Cloud OAuth 2.0 Web Client ID (Google Health API enabled)
- *   GHEALTH_CLIENT_SECRET - Google Cloud OAuth 2.0 Web Client Secret
- *   WEBAPP_URL            - Your deployed Apps Script Web App URL (https://script.google.com/macros/s/.../exec)
- *
- * Auto-populated after 1-click OAuth (?secret=...&action=auth):
- *   GHEALTH_REFRESH_TOKEN - Stored automatically by Apps Script
- *
- * Optional Script Properties:
- *   GH_BRANCH             - Defaults to "main"
- *   GH_PATH               - Defaults to "data.json"
- *   TIMEZONE              - Defaults to "Asia/Kolkata"
- *   LOOKBACK_DAYS         - Defaults to "3" (set up to "14" for backfill)
- *
- * Schedule:
- *   In Apps Script -> Triggers -> Add Trigger:
- *     Function: syncGoogleHealthNow | Event: Time-driven | Minutes timer | Every 15 minutes
+ * V4 Hardening Highlights:
+ *   - Top-level OAuth navigation (target="_top") + prompt=consent + single-use CacheService UUID state + no-referrer meta
+ *   - Early ScriptLock before OAuth token refresh (prevents concurrent token rotation races)
+ *   - Fails loudly when 5/5 Google Health endpoints error out (never masks revoked scopes as "0 updates")
+ *   - Bootstraps { version: 2, dailyLogs: {} } automatically on GitHub 404 (brand-new private data repo)
+ *   - Decoupled timestamps: writes ONLY log.healthSyncedAt & data.lastHealthSyncAt (NEVER clobbers user updatedAt!)
+ *   - Respects PWA manual overrides (workoutDismissed, bedOnTimeManual, sleepHoursManual, weightUpdatedAt)
+ *   - Deduplicates overlapping exercise intervals, filters <180m daytime naps, scores 06:00-08:59 mainSleep bedtimes as late
+ *   - Throttles step-only micro-commits (<500 steps within 60m) while committing sleep/weight/workouts/RHR immediately
  */
 
 var GHEALTH_SCOPES = [
@@ -33,28 +21,35 @@ var GHEALTH_SCOPES = [
   'https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly'
 ];
 
+var GHEALTH_ENDPOINT_COUNT = 5;
+var STEP_THROTTLE_DELTA = 500;
+var STEP_THROTTLE_WINDOW_MS = 60 * 60 * 1000;
+
 // ---------- Web App Endpoints (Status, 1-Click OAuth, Manual Sync, Optional Webhook) ----------
 
 function doGet(e) {
   var cfg = getConfig_();
   var params = (e && e.parameter) || {};
 
-  // 1. OAuth 2.0 Callback from Google (?code=...&state=WEBHOOK_SECRET)
+  // 1. OAuth 2.0 Callback from Google (?code=...&state=<single-use-uuid>)
   if (params.code) {
-    if (!cfg.secret || params.state !== cfg.secret) {
-      return htmlResponse_('<h2>Unauthorized OAuth state</h2><p>Secret mismatch. Retry ?secret=...&action=auth.</p>');
+    if (!consumeOAuthStateNonce_(params.state)) {
+      return htmlResponse_(
+        '<h2>Expired or Invalid OAuth State</h2>' +
+        '<p>This authorization link has expired or was already used. Re-open <code>?secret=...&amp;action=auth</code> to start a fresh sign-in.</p>'
+      );
     }
     var tokenRes = exchangeAuthCode_(cfg, params.code);
     if (!tokenRes.ok) {
       return htmlResponse_('<h2>Google Health Auth Failed</h2><pre>' + escapeHtml_(tokenRes.error) + '</pre>');
     }
-    var firstSync = syncGoogleHealthInternal_(7);
+    var firstSync = syncGoogleHealthInternal_(7, { forceCommit: true });
     return htmlResponse_(
-      '<h2>QuestOS × Google Health Connected!</h2>' +
+      '<h2>Superfocus × Google Health Connected!</h2>' +
       '<p>Refresh token saved securely in Script Properties.</p>' +
       '<p><strong>First sync result:</strong></p>' +
       '<pre>' + escapeHtml_(JSON.stringify(firstSync, null, 2)) + '</pre>' +
-      '<p>Now add a <strong>15-minute Time-driven Trigger</strong> for <code>syncGoogleHealthNow</code> in Apps Script.</p>'
+      '<p>Ensure your <strong>15-minute Time-driven Trigger</strong> for <code>syncGoogleHealthNow</code> is active in Apps Script.</p>'
     );
   }
 
@@ -77,26 +72,31 @@ function doGet(e) {
         error: 'Set GHEALTH_CLIENT_ID, GHEALTH_CLIENT_SECRET, and WEBAPP_URL in Script Properties first.'
       });
     }
-    var authUrl = buildGoogleAuthUrl_(cfg);
+    var stateNonce = createOAuthStateNonce_();
+    var authUrl = buildGoogleAuthUrl_(cfg, stateNonce);
     return htmlResponse_(
       '<h2>Connect Fitbit / Google Health</h2>' +
       '<p>Click below to authorize read-only access (Sleep, Weight, Steps, Resting HR, Exercise):</p>' +
-      '<p><a href="' + escapeHtml_(authUrl) + '" style="display:inline-block;padding:12px 20px;background:#0f766e;color:#fff;border-radius:8px;text-decoration:none;font-weight:bold;">Authorize Google Health API</a></p>' +
+      '<p><a href="' + escapeHtml_(authUrl) + '" target="_top" rel="noopener noreferrer" ' +
+      'style="display:inline-block;padding:12px 20px;background:#0f766e;color:#fff;border-radius:8px;text-decoration:none;font-weight:bold;">' +
+      'Authorize Google Health API</a></p>' +
       '<p style="color:#666;font-size:12px;">If Google shows an "unverified app" screen for your personal project, click <strong>Advanced → Go to QuestOS</strong>.</p>'
     );
   }
 
   // 3. Run Manual Sync (?secret=...&action=sync&days=7)
   if (action === 'sync') {
-    var days = parseInt(params.days, 10) || 7;
-    return jsonResponse_(syncGoogleHealthInternal_(Math.min(Math.max(days, 1), 30)));
+    var days = parseInt(params.days, 10) || cfg.lookbackDays || 7;
+    return jsonResponse_(syncGoogleHealthInternal_(Math.min(Math.max(days, 1), 30), { forceCommit: true }));
   }
 
   // 4. Default health status check
   return jsonResponse_({
     ok: true,
-    service: 'QuestOS Google Health v4 Sync Bridge',
+    service: 'Superfocus (QuestOS) Google Health v4 Sync Bridge',
+    version: '4.0',
     timezone: cfg.timezone,
+    lookbackDays: cfg.lookbackDays,
     target: cfg.owner && cfg.repo ? cfg.owner + '/' + cfg.repo + '/' + cfg.path : 'unconfigured',
     googleHealthConfigured: Boolean(cfg.ghClientId && cfg.ghClientSecret && cfg.webAppUrl),
     googleHealthAuthorized: Boolean(cfg.ghRefreshToken)
@@ -108,7 +108,7 @@ function doGet(e) {
  */
 function syncGoogleHealthNow() {
   var cfg = getConfig_();
-  var res = syncGoogleHealthInternal_(cfg.lookbackDays);
+  var res = syncGoogleHealthInternal_(cfg.lookbackDays, { forceCommit: false });
   Logger.log(JSON.stringify(res));
   if (!res.ok) {
     throw new Error(res.error || 'Google Health sync failed');
@@ -121,6 +121,7 @@ function syncGoogleHealthNow() {
  */
 function doPost(e) {
   var lock = LockService.getScriptLock();
+  var hasLock = false;
   try {
     var cfg = getConfig_();
     var secret = (e && e.parameter && e.parameter.secret) || '';
@@ -137,20 +138,30 @@ function doPost(e) {
     if (payload && payload.body && typeof payload.body === 'object' && !Array.isArray(payload.body)) {
       payload = payload.body;
     }
+    lock.waitLock(25000);
+    hasLock = true;
     var snapshots = extractHcWebhookSnapshots_(payload, cfg.timezone);
-    return jsonResponse_(commitSnapshotsToGitHub_(cfg, snapshots, lock, 'sync(health): HC Webhook update'));
+    return jsonResponse_(commitSnapshotsToGitHub_(cfg, snapshots, 'sync(health): HC Webhook update', { forceCommit: true }));
   } catch (err) {
     return jsonResponse_({ ok: false, error: String(err && err.message ? err.message : err) });
   } finally {
-    try { lock.releaseLock(); } catch (_) {}
+    if (hasLock) {
+      try { lock.releaseLock(); } catch (_) {}
+    }
   }
 }
 
 // ---------- Google Health API v4 Sync Engine ----------
 
-function syncGoogleHealthInternal_(lookbackDays) {
+function syncGoogleHealthInternal_(lookbackDays, syncOpts) {
+  var opts = syncOpts || {};
   var lock = LockService.getScriptLock();
+  var hasLock = false;
   try {
+    // Acquire ScriptLock BEFORE token refresh so concurrent triggers never race on refresh_token rotation
+    lock.waitLock(25000);
+    hasLock = true;
+
     var cfg = getConfig_();
     if (!cfg.owner || !cfg.repo || !cfg.token) {
       return { ok: false, error: 'Missing GH_OWNER, GH_REPO, or GH_TOKEN in Script Properties.' };
@@ -165,7 +176,7 @@ function syncGoogleHealthInternal_(lookbackDays) {
     }
     var accessToken = tokenRes.accessToken;
 
-    var days = Math.min(Math.max(Number(lookbackDays) || 3, 1), 30);
+    var days = Math.min(Math.max(Number(lookbackDays) || 7, 1), 30);
     var now = new Date();
     var startDate = new Date(now.getTime() - (days - 1) * 86400000);
     var tomorrowDate = new Date(now.getTime() + 86400000);
@@ -203,41 +214,21 @@ function syncGoogleHealthInternal_(lookbackDays) {
       });
     } catch (e1) { errors.push('steps: ' + e1.message); }
 
-    // 2. Sleep via reconcile (prefers mainSleep, handles civil_end_time)
+    // 2. Sleep via reconcile (prefers mainSleep, filters <180m daytime non-mainSleep naps)
     try {
       var sleepFilter = 'sleep.interval.civil_end_time >= "' + startStr + '" AND sleep.interval.civil_end_time < "' + endExclusiveStr + '"';
-      var sleepPts = ghealthListAll_(accessToken, '/users/me/dataTypes/sleep/dataPoints:reconcile', sleepFilter, 25);
-      var bestSleepMeta = {};
-      sleepPts.forEach(function (dp) {
-        var s = dp.sleep;
-        if (!s || !s.interval) return;
-        var isMain = Boolean(s.metadata && s.metadata.mainSleep);
-        var isNap = Boolean(s.metadata && s.metadata.nap);
-        if (isNap && !isMain) return;
-
-        var startMs = s.interval.startTime ? new Date(s.interval.startTime).getTime() : NaN;
-        var endMs = s.interval.endTime ? new Date(s.interval.endTime).getTime() : NaN;
-        var minsAsleep = s.summary && s.summary.minutesAsleep ? parseInt(s.summary.minutesAsleep, 10) : 0;
-        var minsPeriod = s.summary && s.summary.minutesInSleepPeriod ? parseInt(s.summary.minutesInSleepPeriod, 10) : 0;
-        var durationMins = minsAsleep || minsPeriod || (!isNaN(startMs) && !isNaN(endMs) ? Math.round((endMs - startMs) / 60000) : 0);
-        if (durationMins < 60) return;
-
-        var wakeDateKey = civilDateOrFormat_(s.interval.civilEndTime, s.interval.endTime, cfg.timezone);
-        if (!wakeDateKey) return;
-
-        var prev = bestSleepMeta[wakeDateKey];
-        var shouldReplace = !prev || (isMain && !prev.isMain) || (isMain === prev.isMain && durationMins > prev.durationMins);
-        if (shouldReplace) {
-          bestSleepMeta[wakeDateKey] = { isMain: isMain, durationMins: durationMins };
-          var day = getDay(wakeDateKey);
-          day.sleepBedtime = civilTimeOrFormat_(s.interval.civilStartTime, s.interval.startTime, cfg.timezone);
-          day.sleepWakeTime = civilTimeOrFormat_(s.interval.civilEndTime, s.interval.endTime, cfg.timezone);
-          day.sleepHours = round1_(durationMins / 60);
-        }
+      var sleepPts = ghealthListAll_(accessToken, '/users/me/dataTypes/sleep/dataPoints:reconcile', sleepFilter, 100);
+      var sleepByWakeDate = selectBestSleepByDate_(sleepPts, cfg.timezone);
+      Object.keys(sleepByWakeDate).forEach(function (wakeKey) {
+        var sl = sleepByWakeDate[wakeKey];
+        var day = getDay(wakeKey);
+        day.sleepBedtime = sl.sleepBedtime;
+        day.sleepWakeTime = sl.sleepWakeTime;
+        day.sleepHours = sl.sleepHours;
       });
     } catch (e2) { errors.push('sleep: ' + e2.message); }
 
-    // 3. Weight (weightGrams -> kg)
+    // 3. Weight (weightGrams -> kg, preserves physical sample ISO timestamp)
     try {
       var weightFilter = 'weight.sample_time.civil_time >= "' + startStr + '" AND weight.sample_time.civil_time < "' + endExclusiveStr + '"';
       var weightPts = ghealthListAll_(accessToken, '/users/me/dataTypes/weight/dataPoints', weightFilter, 200);
@@ -253,7 +244,9 @@ function syncGoogleHealthInternal_(lookbackDays) {
         var ts = w.sampleTime.physicalTime ? new Date(w.sampleTime.physicalTime).getTime() : 0;
         if (!latestWeightTs[dk] || ts >= latestWeightTs[dk]) {
           latestWeightTs[dk] = ts;
-          getDay(dk).weightKg = round1_(kg);
+          var day = getDay(dk);
+          day.weightKg = round1_(kg);
+          if (w.sampleTime.physicalTime) day.weightSampleIso = w.sampleTime.physicalTime;
         }
       });
     } catch (e3) { errors.push('weight: ' + e3.message); }
@@ -272,42 +265,138 @@ function syncGoogleHealthInternal_(lookbackDays) {
       });
     } catch (e4) { errors.push('rhr: ' + e4.message); }
 
-    // 5. Exercise Sessions
+    // 5. Exercise Sessions (deduplicating overlapping multi-source intervals)
     try {
       var exFilter = 'exercise.interval.civil_start_time >= "' + startStr + '" AND exercise.interval.civil_start_time < "' + endExclusiveStr + '"';
-      var exPts = ghealthListAll_(accessToken, '/users/me/dataTypes/exercise/dataPoints', exFilter, 25);
-      var typeSets = {};
-      exPts.forEach(function (dp) {
-        var ex = dp.exercise;
-        if (!ex || !ex.interval) return;
-        var dk = civilDateOrFormat_(ex.interval.civilStartTime, ex.interval.startTime, cfg.timezone);
-        if (!dk) return;
-
-        var mins = parseDurationSeconds_(ex.activeDuration) / 60;
-        if (!mins && ex.interval.startTime && ex.interval.endTime) {
-          mins = Math.max(0, (new Date(ex.interval.endTime).getTime() - new Date(ex.interval.startTime).getTime()) / 60000);
-        }
-        mins = Math.round(mins);
-        if (mins <= 0) return;
-
+      var exPts = ghealthListAll_(accessToken, '/users/me/dataTypes/exercise/dataPoints', exFilter, 100);
+      var exByDate = aggregateExercisesByDay_(exPts, cfg.timezone);
+      Object.keys(exByDate).forEach(function (dk) {
         var day = getDay(dk);
-        day.workoutMins = (day.workoutMins || 0) + mins;
-        var label = mapExerciseType_(ex.exerciseType || ex.displayName);
-        if (!typeSets[dk]) typeSets[dk] = [];
-        if (typeSets[dk].indexOf(label) === -1) typeSets[dk].push(label);
-        day.workoutTypes = typeSets[dk].slice(0, 2).join(' + ');
+        day.workoutMins = exByDate[dk].workoutMins;
+        day.workoutTypes = exByDate[dk].workoutTypes;
       });
     } catch (e5) { errors.push('exercise: ' + e5.message); }
 
+    // Fail loudly when all 5 Google Health endpoints fail (e.g. revoked scopes or API disabled)
+    if (errors.length >= GHEALTH_ENDPOINT_COUNT) {
+      return {
+        ok: false,
+        error: 'All ' + GHEALTH_ENDPOINT_COUNT + ' Google Health endpoints failed: ' + errors.join(' | ')
+      };
+    }
+
     var snapshots = Object.keys(byDate).sort().map(function (k) { return byDate[k]; });
-    var commitRes = commitSnapshotsToGitHub_(cfg, snapshots, lock, 'sync(health): Google Health API v4 update');
+    var commitRes = commitSnapshotsToGitHub_(cfg, snapshots, 'sync(health): Google Health API v4 update', opts);
     if (errors.length) commitRes.warnings = errors;
     return commitRes;
   } catch (err) {
     return { ok: false, error: String(err && err.message ? err.message : err) };
   } finally {
-    try { lock.releaseLock(); } catch (_) {}
+    if (hasLock) {
+      try { lock.releaseLock(); } catch (_) {}
+    }
   }
+}
+
+function selectBestSleepByDate_(sleepPts, timezone) {
+  var bestSleepMeta = {};
+  var result = {};
+  (sleepPts || []).forEach(function (dp) {
+    var s = dp && dp.sleep;
+    if (!s || !s.interval) return;
+    var isMain = Boolean(s.metadata && s.metadata.mainSleep);
+    var isNap = Boolean(s.metadata && s.metadata.nap);
+    if (isNap && !isMain) return;
+
+    var startMs = s.interval.startTime ? new Date(s.interval.startTime).getTime() : NaN;
+    var endMs = s.interval.endTime ? new Date(s.interval.endTime).getTime() : NaN;
+    var minsAsleep = s.summary && s.summary.minutesAsleep ? parseInt(s.summary.minutesAsleep, 10) : 0;
+    var minsPeriod = s.summary && s.summary.minutesInSleepPeriod ? parseInt(s.summary.minutesInSleepPeriod, 10) : 0;
+    var durationMins = minsAsleep || minsPeriod || (!isNaN(startMs) && !isNaN(endMs) ? Math.round((endMs - startMs) / 60000) : 0);
+    if (durationMins < 60) return;
+
+    var bedtimeStr = civilTimeOrFormat_(s.interval.civilStartTime, s.interval.startTime, timezone);
+    var bedMins = parseHHmm_(bedtimeStr);
+    // Filter <180m daytime non-mainSleep naps (09:00..17:59 start) so short afternoon naps never overwrite night sleep
+    if (!isMain && bedMins !== null && bedMins >= 9 * 60 && bedMins < 18 * 60 && durationMins < 180) {
+      return;
+    }
+
+    var wakeDateKey = civilDateOrFormat_(s.interval.civilEndTime, s.interval.endTime, timezone);
+    if (!wakeDateKey) return;
+
+    var prev = bestSleepMeta[wakeDateKey];
+    var shouldReplace = !prev || (isMain && !prev.isMain) || (isMain === prev.isMain && durationMins > prev.durationMins);
+    if (shouldReplace) {
+      bestSleepMeta[wakeDateKey] = { isMain: isMain, durationMins: durationMins };
+      result[wakeDateKey] = {
+        sleepBedtime: bedtimeStr,
+        sleepWakeTime: civilTimeOrFormat_(s.interval.civilEndTime, s.interval.endTime, timezone),
+        sleepHours: round1_(durationMins / 60)
+      };
+    }
+  });
+  return result;
+}
+
+function aggregateExercisesByDay_(exPts, timezone) {
+  var perDay = {};
+  (exPts || []).forEach(function (dp) {
+    var ex = dp && dp.exercise;
+    if (!ex || !ex.interval) return;
+    var dk = civilDateOrFormat_(ex.interval.civilStartTime, ex.interval.startTime, timezone);
+    if (!dk) return;
+
+    var startMs = ex.interval.startTime ? new Date(ex.interval.startTime).getTime() : NaN;
+    var endMs = ex.interval.endTime ? new Date(ex.interval.endTime).getTime() : NaN;
+    var activeMins = parseDurationSeconds_(ex.activeDuration) / 60;
+    var spanMins = (!isNaN(startMs) && !isNaN(endMs) && endMs > startMs) ? (endMs - startMs) / 60000 : 0;
+    var mins = Math.round(activeMins || spanMins);
+    if (mins <= 0) return;
+
+    if (!perDay[dk]) perDay[dk] = { intervals: [], fallbackMins: 0, types: [] };
+    if (!isNaN(startMs) && !isNaN(endMs) && endMs > startMs) {
+      perDay[dk].intervals.push({ startMs: startMs, endMs: endMs, mins: mins });
+    } else {
+      perDay[dk].fallbackMins += mins;
+    }
+    var label = mapExerciseType_(ex.exerciseType || ex.displayName);
+    if (perDay[dk].types.indexOf(label) === -1) perDay[dk].types.push(label);
+  });
+
+  var out = {};
+  Object.keys(perDay).forEach(function (dk) {
+    var entry = perDay[dk];
+    var totalMins = entry.fallbackMins;
+    if (entry.intervals.length) {
+      entry.intervals.sort(function (a, b) { return a.startMs - b.startMs; });
+      var merged = [entry.intervals[0]];
+      for (var i = 1; i < entry.intervals.length; i++) {
+        var cur = entry.intervals[i];
+        var last = merged[merged.length - 1];
+        // Merge overlapping / duplicate watch+phone intervals (within 1 min)
+        if (cur.startMs <= last.endMs + 60000) {
+          if (cur.endMs > last.endMs) {
+            var extraSpan = Math.round((cur.endMs - last.endMs) / 60000);
+            last.mins = Math.max(last.mins, cur.mins, last.mins + extraSpan);
+            last.endMs = cur.endMs;
+          } else {
+            last.mins = Math.max(last.mins, cur.mins);
+          }
+        } else {
+          merged.push({ startMs: cur.startMs, endMs: cur.endMs, mins: cur.mins });
+        }
+      }
+      for (var j = 0; j < merged.length; j++) totalMins += merged[j].mins;
+    }
+    if (totalMins > 0) {
+      out[dk] = {
+        workoutMins: Math.round(totalMins),
+        workoutTypes: entry.types.slice(0, 2).join(' + ') || 'Workout'
+      };
+    }
+  });
+  return out;
 }
 
 function ghealthListAll_(accessToken, path, filter, pageSize) {
@@ -348,17 +437,34 @@ function ghealthFetch_(accessToken, method, pathAndQuery, bodyObj) {
   return text ? JSON.parse(text) : {};
 }
 
-// ---------- Google OAuth 2.0 Helpers ----------
+// ---------- Single-Use OAuth 2.0 Helpers ----------
 
-function buildGoogleAuthUrl_(cfg) {
+function createOAuthStateNonce_() {
+  var nonce = Utilities.getUuid();
+  CacheService.getScriptCache().put('oauth_state_' + nonce, '1', 600);
+  return nonce;
+}
+
+function consumeOAuthStateNonce_(stateParam) {
+  var nonce = String(stateParam || '').trim();
+  if (!nonce) return false;
+  var cache = CacheService.getScriptCache();
+  var hit = cache.get('oauth_state_' + nonce);
+  if (!hit) return false;
+  cache.remove('oauth_state_' + nonce);
+  return true;
+}
+
+function buildGoogleAuthUrl_(cfg, stateNonce) {
   var query = [
     'client_id=' + encodeURIComponent(cfg.ghClientId),
     'redirect_uri=' + encodeURIComponent(cfg.webAppUrl),
     'response_type=code',
     'scope=' + encodeURIComponent(GHEALTH_SCOPES.join(' ')),
     'access_type=offline',
+    'prompt=consent',
     'include_granted_scopes=true',
-    'state=' + encodeURIComponent(cfg.secret)
+    'state=' + encodeURIComponent(stateNonce)
   ].join('&');
   return 'https://accounts.google.com/o/oauth2/v2/auth?' + query;
 }
@@ -380,14 +486,13 @@ function exchangeAuthCode_(cfg, code) {
   if (status < 200 || status >= 300 || !body.access_token) {
     return { ok: false, error: res.getContentText() };
   }
-  if (body.refresh_token) {
-    PropertiesService.getScriptProperties().setProperty('GHEALTH_REFRESH_TOKEN', body.refresh_token);
-  } else if (!cfg.ghRefreshToken) {
+  if (!body.refresh_token) {
     return {
       ok: false,
-      error: 'Google did not return a refresh_token. Revoke previous consent at myaccount.google.com/permissions and retry ?action=auth.'
+      error: 'Google did not return a refresh_token even with prompt=consent. Revoke prior access at myaccount.google.com/permissions and retry ?action=auth.'
     };
   }
+  PropertiesService.getScriptProperties().setProperty('GHEALTH_REFRESH_TOKEN', body.refresh_token);
   return { ok: true, accessToken: body.access_token };
 }
 
@@ -413,22 +518,27 @@ function refreshAccessToken_(cfg) {
   return { ok: true, accessToken: body.access_token };
 }
 
-// ---------- Commit & Non-Destructive QuestOS Merger ----------
+// ---------- Commit & Non-Destructive V2/V4 Superfocus Merger ----------
 
-function commitSnapshotsToGitHub_(cfg, snapshots, lock, commitPrefix) {
+function commitSnapshotsToGitHub_(cfg, snapshots, commitPrefix, syncOpts) {
   if (!snapshots.length) {
     return { ok: true, updatedDays: 0, message: 'No new health records in window' };
   }
-  lock.waitLock(25000);
   var nowIso = new Date().toISOString();
 
   for (var attempt = 1; attempt <= 2; attempt++) {
     var remote = githubGetFile_(cfg);
     if (remote.error) return { ok: false, error: remote.error };
 
-    var merged = mergeSnapshotsIntoQuestOS_(remote.data, snapshots, nowIso);
+    var merged = mergeSnapshotsIntoQuestOS_(remote.data, snapshots, nowIso, syncOpts);
     if (!merged.changed) {
-      return { ok: true, updatedDays: 0, message: 'Already up to date', summary: merged.summary };
+      return {
+        ok: true,
+        updatedDays: 0,
+        throttled: Boolean(merged.throttled),
+        message: merged.throttled ? 'Step-only micro-delta throttled (<500 steps within 60m)' : 'Already up to date',
+        summary: merged.summary
+      };
     }
 
     var todayStr = formatDateInTz_(new Date(), cfg.timezone, 'yyyy-MM-dd');
@@ -436,18 +546,20 @@ function commitSnapshotsToGitHub_(cfg, snapshots, lock, commitPrefix) {
     if (putRes.ok) {
       return { ok: true, updatedDays: merged.updatedDays, summary: merged.summary };
     }
-    if (putRes.statusCode === 409 && attempt === 1) continue;
+    if ((putRes.statusCode === 409 || putRes.statusCode === 422) && attempt === 1) continue;
     return { ok: false, error: putRes.error || ('GitHub PUT failed: ' + putRes.statusCode) };
   }
   return { ok: false, error: 'Sync conflict persisted after retry' };
 }
 
+// 18:00..05:59 overnight window; 06:00..08:59 ultra-late scored false; 09:00..17:59 daytime nap returns null
 function isBedtimeOnTime_(bedtimeHHmm, cutoffHHmm) {
   var bed = parseHHmm_(bedtimeHHmm);
   if (bed === null) return null;
+  if (bed >= 9 * 60 && bed < 18 * 60) return null;
+  if (bed >= 6 * 60 && bed < 9 * 60) return false;
   var cut = parseHHmm_(cutoffHHmm || '22:45');
   if (cut === null) cut = 22 * 60 + 45;
-  if (bed >= 6 * 60 && bed < 18 * 60) return null;
   function shift(m) { return m >= 18 * 60 ? m - 18 * 60 : m + 6 * 60; }
   return shift(bed) <= shift(cut);
 }
@@ -461,108 +573,141 @@ function parseHHmm_(s) {
   return h * 60 + m;
 }
 
-function mergeSnapshotsIntoQuestOS_(data, snapshots, nowIso) {
+function emptyV2DailyLog_() {
+  return {
+    adventure: '',
+    focusDone: false,
+    bedOnTime: false,
+    audioChores: false,
+    sunlight: false,
+    meditation: false,
+    workout: 'None',
+    workoutDismissed: false,
+    sonTime: false,
+    guitar: false,
+    customHabits: {},
+    weightKg: null,
+    sleepExcuse: ''
+  };
+}
+
+function mergeSnapshotsIntoQuestOS_(data, snapshots, nowIso, syncOpts) {
+  var opts = syncOpts || {};
+  if (!data.version) data.version = 2;
   if (!data.profile) data.profile = {};
   if (!data.dailyLogs) data.dailyLogs = {};
   var cutoff = data.profile.bedtimeCutoff || '22:45';
+  var prevHealthSyncMs = data.lastHealthSyncAt ? new Date(data.lastHealthSyncAt).getTime() : 0;
+  var nowMs = new Date(nowIso).getTime();
 
   var anyChanged = false;
+  var hasNonStepChange = false;
+  var maxStepDelta = 0;
   var updatedDays = 0;
 
   snapshots.forEach(function (snap) {
-    var log = data.dailyLogs[snap.date] || {
-      adventure: '',
-      bedOnTime: false,
-      audioChores: false,
-      sunlight: false,
-      meditation: false,
-      workout: 'None',
-      deepThink: false,
-      sonTime: false,
-      guitar: false,
-      weightKg: null,
-      ytMins: 0,
-      sleepExcuse: ''
-    };
+    var existing = data.dailyLogs[snap.date];
+    var log = existing ? JSON.parse(JSON.stringify(existing)) : emptyV2DailyLog_();
     var dayChanged = false;
+    var dayNonStepChanged = false;
 
-    if (snap.sleepBedtime) {
-      if (log.sleepBedtime !== snap.sleepBedtime) {
+    // 1. Sleep (respects manual sleepHoursManual & bedOnTimeManual overrides from PWA Vitals dialog)
+    if (!log.sleepHoursManual) {
+      if (snap.sleepBedtime && log.sleepBedtime !== snap.sleepBedtime) {
         log.sleepBedtime = snap.sleepBedtime;
         dayChanged = true;
-        var onTime = isBedtimeOnTime_(snap.sleepBedtime, cutoff);
-        if (onTime !== null && log.bedOnTime !== onTime) {
-          log.bedOnTime = onTime;
+        dayNonStepChanged = true;
+      }
+      if (snap.sleepWakeTime && log.sleepWakeTime !== snap.sleepWakeTime) {
+        log.sleepWakeTime = snap.sleepWakeTime;
+        dayChanged = true;
+        dayNonStepChanged = true;
+      }
+      if (typeof snap.sleepHours === 'number') {
+        if (typeof log.sleepHours !== 'number' || Math.abs(log.sleepHours - snap.sleepHours) >= 0.05) {
+          log.sleepHours = snap.sleepHours;
           dayChanged = true;
+          dayNonStepChanged = true;
+        }
+      }
+    }
+    if (log.sleepBedtime && !log.bedOnTimeManual) {
+      var onTime = isBedtimeOnTime_(log.sleepBedtime, cutoff);
+      if (onTime !== null && log.bedOnTime !== onTime) {
+        log.bedOnTime = onTime;
+        dayChanged = true;
+        dayNonStepChanged = true;
+      }
+    }
+
+    // 2. Weight (respects newer manual weightUpdatedAt from PWA)
+    if (typeof snap.weightKg === 'number') {
+      var manualWtMs = log.weightUpdatedAt ? new Date(log.weightUpdatedAt).getTime() : 0;
+      var sampleWtMs = snap.weightSampleIso ? new Date(snap.weightSampleIso).getTime() : 0;
+      var manualWins = manualWtMs > 0 && (!sampleWtMs || manualWtMs > sampleWtMs);
+      if (!manualWins) {
+        if (typeof log.weightKg !== 'number' || Math.abs(log.weightKg - snap.weightKg) >= 0.05) {
+          log.weightKg = snap.weightKg;
+          dayChanged = true;
+          dayNonStepChanged = true;
         }
       }
     }
 
-    if (snap.sleepWakeTime && log.sleepWakeTime !== snap.sleepWakeTime) {
-      log.sleepWakeTime = snap.sleepWakeTime;
-      dayChanged = true;
-    }
-
-    if (typeof snap.sleepHours === 'number') {
-      if (typeof log.sleepHours !== 'number' || Math.abs(log.sleepHours - snap.sleepHours) >= 0.05) {
-        log.sleepHours = snap.sleepHours;
-        dayChanged = true;
-      }
-    }
-
-    if (typeof snap.weightKg === 'number') {
-      if (typeof log.weightKg !== 'number' || Math.abs(log.weightKg - snap.weightKg) >= 0.05) {
-        log.weightKg = snap.weightKg;
-        dayChanged = true;
-      }
-    }
-
+    // 3. Steps (monotonic max for the day + step-only commit throttle tracking)
     if (typeof snap.steps === 'number' && snap.steps > 0) {
-      var targetSteps = Math.max(Number(log.steps || 0), snap.steps);
-      if (log.steps !== targetSteps) {
+      var prevSteps = Number(log.steps || 0);
+      var targetSteps = Math.max(prevSteps, snap.steps);
+      if (targetSteps > prevSteps) {
+        var delta = targetSteps - prevSteps;
+        if (delta > maxStepDelta) maxStepDelta = delta;
         log.steps = targetSteps;
         dayChanged = true;
       }
     }
 
+    // 4. Resting HR
     if (typeof snap.restingHr === 'number' && snap.restingHr > 0) {
       if (log.restingHr !== snap.restingHr) {
         log.restingHr = snap.restingHr;
         dayChanged = true;
+        dayNonStepChanged = true;
       }
     }
 
+    // 5. Exercise / Workouts (respects log.workoutDismissed so unchecking Workout in PWA sticks!)
     if (typeof snap.workoutMins === 'number' && snap.workoutMins > 0) {
       var targetMins = Math.max(Number(log.workoutMins || 0), snap.workoutMins);
       if (log.workoutMins !== targetMins) {
         log.workoutMins = targetMins;
         dayChanged = true;
+        dayNonStepChanged = true;
       }
       var typeLabel = snap.workoutTypes || 'Workout';
       if (log.workoutTypes !== typeLabel) {
         log.workoutTypes = typeLabel;
         dayChanged = true;
+        dayNonStepChanged = true;
       }
-      var curW = log.workout || 'None';
-      if (targetMins >= 15 && (curW === 'None' || curW === 'Rest')) {
-        log.workout = typeLabel;
-        dayChanged = true;
+      if (!log.workoutDismissed) {
+        var curW = typeof log.workout === 'string' ? log.workout : 'None';
+        if (targetMins >= 15 && (curW === 'None' || curW === 'Rest' || !curW)) {
+          log.workout = typeLabel;
+          dayChanged = true;
+          dayNonStepChanged = true;
+        }
       }
     }
 
     if (dayChanged) {
+      // CRITICAL (P0-2): ONLY stamp healthSyncedAt — NEVER touch log.updatedAt or log.manualUpdatedAt!
       log.healthSyncedAt = nowIso;
-      log.updatedAt = nowIso;
       data.dailyLogs[snap.date] = log;
       anyChanged = true;
+      if (dayNonStepChanged) hasNonStepChange = true;
       updatedDays++;
     }
   });
-
-  if (anyChanged) {
-    data.updatedAt = nowIso;
-    data.lastHealthSyncAt = nowIso;
-  }
 
   var latest = snapshots[snapshots.length - 1];
   var parts = [];
@@ -571,12 +716,38 @@ function mergeSnapshotsIntoQuestOS_(data, snapshots, nowIso) {
   if (latest.steps) parts.push(latest.steps + ' steps');
   if (latest.restingHr) parts.push(latest.restingHr + ' bpm RHR');
   if (latest.workoutMins) parts.push((latest.workoutTypes || 'Workout') + ' ' + latest.workoutMins + 'm');
+  var summaryStr = latest.date + ': ' + parts.join(' · ');
+
+  // Throttle trivial step-only micro-commits (<500 steps within 60m) on scheduled triggers
+  if (
+    anyChanged &&
+    !opts.forceCommit &&
+    !hasNonStepChange &&
+    maxStepDelta < STEP_THROTTLE_DELTA &&
+    prevHealthSyncMs > 0 &&
+    !isNaN(prevHealthSyncMs) &&
+    (nowMs - prevHealthSyncMs) < STEP_THROTTLE_WINDOW_MS
+  ) {
+    return {
+      data: data,
+      changed: false,
+      throttled: true,
+      updatedDays: 0,
+      summary: summaryStr
+    };
+  }
+
+  if (anyChanged) {
+    // CRITICAL (P0-2): ONLY stamp lastHealthSyncAt — NEVER touch root data.updatedAt!
+    data.lastHealthSyncAt = nowIso;
+  }
 
   return {
     data: data,
     changed: anyChanged,
+    throttled: false,
     updatedDays: updatedDays,
-    summary: latest.date + ': ' + parts.join(' · ')
+    summary: summaryStr
   };
 }
 
@@ -653,20 +824,40 @@ function extractHcWebhookSnapshots_(payload, tz) {
 // ---------- GitHub Contents API Helpers ----------
 
 function githubGetFile_(cfg) {
-  var url = 'https://api.github.com/repos/' + cfg.owner + '/' + cfg.repo + '/contents/' + cfg.path + '?ref=' + encodeURIComponent(cfg.branch);
-  var res = UrlFetchApp.fetch(url, {
+  var baseUrl = 'https://api.github.com/repos/' + cfg.owner + '/' + cfg.repo + '/contents/' + cfg.path + '?ref=' + encodeURIComponent(cfg.branch);
+  var res = UrlFetchApp.fetch(baseUrl, {
     method: 'get',
     muteHttpExceptions: true,
     headers: {
       Authorization: 'Bearer ' + cfg.token,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'QuestOS-HealthSync-GAS/2.0'
+      'User-Agent': 'Superfocus-HealthSync-GAS/4.0'
     }
   });
   var code = res.getResponseCode();
+  // Blind #5: bootstrap initial v2 document when private data repo doesn't have data.json yet
+  if (code === 404) {
+    return { sha: null, data: { version: 2, dailyLogs: {} } };
+  }
   if (code !== 200) return { error: 'GitHub GET failed (HTTP ' + code + ')' };
   var obj = JSON.parse(res.getContentText());
+  if (!obj.content && obj.sha) {
+    var rawRes = UrlFetchApp.fetch(baseUrl, {
+      method: 'get',
+      muteHttpExceptions: true,
+      headers: {
+        Authorization: 'Bearer ' + cfg.token,
+        Accept: 'application/vnd.github.raw+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'Superfocus-HealthSync-GAS/4.0'
+      }
+    });
+    if (rawRes.getResponseCode() !== 200) {
+      return { error: 'GitHub raw GET failed (HTTP ' + rawRes.getResponseCode() + ')' };
+    }
+    return { sha: obj.sha, data: JSON.parse(rawRes.getContentText()) };
+  }
   var rawB64 = String(obj.content || '').replace(/\s+/g, '');
   var decoded = Utilities.newBlob(Utilities.base64Decode(rawB64)).getDataAsString('UTF-8');
   return { sha: obj.sha, data: JSON.parse(decoded) };
@@ -688,7 +879,7 @@ function githubPutFile_(cfg, dataObj, sha, message) {
       Authorization: 'Bearer ' + cfg.token,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'QuestOS-HealthSync-GAS/2.0'
+      'User-Agent': 'Superfocus-HealthSync-GAS/4.0'
     }
   });
   var code = res.getResponseCode();
@@ -708,7 +899,7 @@ function getConfig_() {
     path: (p.getProperty('GH_PATH') || 'data.json').trim().replace(/^\/+/, ''),
     token: (p.getProperty('GH_TOKEN') || '').trim(),
     timezone: (p.getProperty('TIMEZONE') || 'Asia/Kolkata').trim(),
-    lookbackDays: parseInt(p.getProperty('LOOKBACK_DAYS') || '3', 10) || 3,
+    lookbackDays: parseInt(p.getProperty('LOOKBACK_DAYS') || '7', 10) || 7,
     ghClientId: (p.getProperty('GHEALTH_CLIENT_ID') || '').trim(),
     ghClientSecret: (p.getProperty('GHEALTH_CLIENT_SECRET') || '').trim(),
     ghRefreshToken: (p.getProperty('GHEALTH_REFRESH_TOKEN') || '').trim(),
@@ -769,6 +960,7 @@ function escapeHtml_(s) { return String(s || '').replace(/&/g, '&amp;').replace(
 function jsonResponse_(obj) { return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
 function htmlResponse_(html) {
   return HtmlService.createHtmlOutput(
-    '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:system-ui,sans-serif;max-width:600px;margin:32px auto;padding:0 16px;color:#181c1b;">' + html + '</body>'
+    '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<body style="font-family:system-ui,sans-serif;max-width:600px;margin:32px auto;padding:0 16px;color:#181c1b;">' + html + '</body>'
   );
 }
