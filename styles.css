@@ -219,7 +219,20 @@ html, body {
   min-width: 0;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .brand-title {
+  margin: 0;
   font-size: 0.95rem;
   font-weight: 700;
   letter-spacing: -0.02em;
@@ -361,6 +374,13 @@ html.is-standalone .install-banner { display: none !important; }
 .nav-pill-btn[aria-current="page"] {
   background: var(--accent);
   color: var(--accent-on);
+}
+
+html.keyboard-open .floating-nav {
+  display: none;
+}
+html.keyboard-open .app-main {
+  padding-bottom: 14px;
 }
 
 /* ---------- Cards & Surfaces ---------- */
@@ -626,8 +646,26 @@ button, input, select, textarea {
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
-  font-size: 0.85rem;
+  font-size: 0.875rem;
   caret-color: var(--accent);
+}
+
+/* Prevent iOS Safari <16px auto-zoom & enforce 44px WCAG 2.5.5 coarse touch targets */
+@media (pointer: coarse) {
+  :root {
+    --target: 44px;
+  }
+  .input, .textarea, .select {
+    font-size: 16px;
+    min-block-size: 44px;
+  }
+  .habit-row {
+    min-block-size: 44px;
+  }
+  .mic-btn {
+    width: 44px;
+    height: 44px;
+  }
 }
 
 .input-pill {
@@ -852,10 +890,14 @@ button, input, select, textarea {
 }
 
 .coach-composer-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding-top: 6px;
+  padding: 8px 0 4px;
+  background: var(--bg);
 }
 
 .composer-row {

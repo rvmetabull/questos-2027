@@ -8,6 +8,7 @@ import {
   createDefaultData,
   dateKey,
   ensureDayLog,
+  getDayLogView,
   getLatestKnownWeight,
   getProactiveRecommendation,
   getQuarterProgress,
@@ -17,6 +18,7 @@ import {
   idbSet,
   isHabitDone,
   migrateData,
+  nextMonoIso,
   parseDateKey,
   requestPersistence,
   rolloverToNextQuarter,
@@ -24,6 +26,9 @@ import {
 } from './store.js';
 import {
   buildDailyLogsCSV,
+  createSyncCoordinator,
+  decodeSetupCode,
+  encodeSetupCode,
   isGitHubConfigured,
   loadGitHubConfig,
   mergeData,
@@ -67,12 +72,18 @@ const ui = {
   settingsTab: 'general',
   syncState: 'local', // local | syncing | synced | offline | auth_error | error
   coachBusy: false,
+  coachDraft: '',
+  voiceError: '',
   listening: false
 };
 
 let pushDebounce = null;
+let focusInputDebounce = null;
+let lastAutoPullAt = 0;
 let deferredInstallPrompt = null;
 let recognition = null;
+let waitingSwWorker = null;
+let swReloading = false;
 
 // ---------- Helpers ----------
 function esc(str) {
@@ -140,10 +151,40 @@ function applyTheme(palette, mode) {
   if (meta) meta.setAttribute('content', resolved === 'dark' ? '#111418' : pal.color);
 }
 
-// ---------- Persistence & Optimistic Sync ----------
+// ---------- Persistence, Coach Thread Sync & Single-Flight GitHub Mutex ----------
+function syncDataCoachThreadFromLocal() {
+  data.coachThread = (coachLocal.messages || [])
+    .filter((m) => m && typeof m === 'object' && m.id && !String(m.id).startsWith('err_'))
+    .slice(-16);
+}
+
+function hydrateCoachLocalFromData() {
+  const remoteThread = Array.isArray(data.coachThread) ? data.coachThread : [];
+  const localErrs = (coachLocal.messages || []).filter((m) => m && String(m.id || '').startsWith('err_')).slice(-2);
+  const byId = new Map();
+  for (const m of remoteThread) {
+    if (m && m.id) byId.set(m.id, structuredClone(m));
+  }
+  for (const m of (coachLocal.messages || [])) {
+    if (!m || !m.id || String(m.id).startsWith('err_')) continue;
+    const prev = byId.get(m.id);
+    if (!prev || ((m.updatedAt || '') > (prev.updatedAt || ''))) {
+      byId.set(m.id, structuredClone(m));
+    }
+  }
+  const merged = Array.from(byId.values())
+    .sort((a, b) => (a.createdAt || a.id || '').localeCompare(b.createdAt || b.id || ''))
+    .slice(-16);
+  coachLocal.messages = [...merged, ...localErrs];
+  data.coachThread = merged;
+}
+
 async function persistLocal(markDirty = true) {
-  data.updatedAt = new Date().toISOString();
-  if (markDirty) syncMeta.dirty = true;
+  if (markDirty) {
+    data.updatedAt = nextMonoIso(data.updatedAt);
+    syncCoordinator.bumpMutation();
+    syncMeta.dirty = true;
+  }
   await Promise.all([
     idbSet('appData', data),
     idbSet('syncMeta', syncMeta)
@@ -152,9 +193,20 @@ async function persistLocal(markDirty = true) {
   if (markDirty && isGitHubConfigured()) scheduleSyncPush();
 }
 
-async function persistCoachLocal() {
+async function persistCoachLocal(syncAcrossDevices = true) {
   coachLocal.messages = (coachLocal.messages || []).slice(-24);
-  await idbSet('coachLocal', coachLocal);
+  if (syncAcrossDevices) {
+    syncDataCoachThreadFromLocal();
+    await Promise.all([idbSet('coachLocal', coachLocal), persistLocal(true)]);
+  } else {
+    await idbSet('coachLocal', coachLocal);
+  }
+}
+
+function isHealthSyncStale() {
+  if (!data?.lastHealthSyncAt) return false;
+  const ts = Date.parse(data.lastHealthSyncAt);
+  return Number.isFinite(ts) && (Date.now() - ts) > 12 * 3600 * 1000;
 }
 
 function updateSyncIndicators() {
@@ -162,23 +214,44 @@ function updateSyncIndicators() {
   const cardDot = document.getElementById('sync-status-dot');
   const cardTitle = document.getElementById('sync-status-title');
   const cardSub = document.getElementById('sync-status-sub');
+  const healthSub = document.getElementById('health-sync-sub');
+  const tokenWarn = document.getElementById('gh-token-warn');
   const cfg = loadGitHubConfig();
 
   let state = ui.syncState;
   if (!isGitHubConfigured(cfg)) state = 'local';
   else if (!navigator.onLine) state = 'offline';
 
-  // Only show subtle dot on gear icon when there is a problem or offline pending changes
+  const healthStale = isHealthSyncStale();
+
+  // Subtle dot on gear icon when there is a sync error, offline pending edits, or >12h Fitbit staleness
   if (gearDot) {
-    gearDot.hidden = !(state === 'auth_error' || state === 'error' || (state === 'offline' && syncMeta.dirty));
+    const showAlert = state === 'auth_error' || state === 'error' || (state === 'offline' && syncMeta.dirty) || healthStale;
+    gearDot.hidden = !showAlert;
     gearDot.style.background = (state === 'auth_error' || state === 'error') ? 'var(--err)' : 'var(--warn)';
+  }
+
+  if (tokenWarn) {
+    tokenWarn.hidden = !String(cfg.token || '').trim().startsWith('ghp_');
+  }
+
+  if (healthSub) {
+    if (data?.lastHealthSyncAt) {
+      healthSub.hidden = false;
+      healthSub.style.color = healthStale ? 'var(--warn)' : 'var(--muted)';
+      healthSub.textContent = healthStale
+        ? `⚠ Fitbit bridge last ran ${timeAgo(data.lastHealthSyncAt)} (>12h stale — check Apps Script trigger).`
+        : `Fitbit bridge active · last health sync ${timeAgo(data.lastHealthSyncAt)}`;
+    } else {
+      healthSub.hidden = true;
+    }
   }
 
   if (cardDot && cardTitle && cardSub) {
     if (state === 'local') {
       cardDot.style.background = 'var(--muted)';
       cardTitle.textContent = 'Local Only';
-      cardSub.textContent = 'Connect your private GitHub data repo to sync across devices.';
+      cardSub.textContent = 'Connect your private GitHub data repo or paste a Setup Code to sync across devices.';
     } else if (state === 'offline') {
       cardDot.style.background = 'var(--warn)';
       cardTitle.textContent = syncMeta.dirty ? 'Offline · Changes queued' : 'Offline';
@@ -210,7 +283,7 @@ function scheduleSyncPush() {
   }, 1500);
 }
 
-async function syncWithGitHub({ pull = false, push = false, toastEl = null } = {}) {
+const syncCoordinator = createSyncCoordinator(async (runOpts, { hasMutatedSinceSnapshot }) => {
   const cfg = loadGitHubConfig();
   if (!isGitHubConfigured(cfg)) {
     ui.syncState = 'local';
@@ -226,26 +299,38 @@ async function syncWithGitHub({ pull = false, push = false, toastEl = null } = {
   ui.syncState = 'syncing';
   updateSyncIndicators();
 
+  let shouldPush = Boolean(runOpts.push);
+  let knownRemoteData = null;
+  let remoteMerged = false;
+
   try {
-    if (pull) {
+    if (runOpts.pull) {
       const remote = await pullFromGitHub(cfg);
       if (remote.data) {
+        knownRemoteData = remote.data;
         data = migrateData(mergeData(data, remote.data));
+        hydrateCoachLocalFromData();
         syncMeta.sha = remote.sha;
-        await idbSet('appData', data);
-        await idbSet('syncMeta', syncMeta);
+        remoteMerged = true;
+        await Promise.all([idbSet('appData', data), idbSet('syncMeta', syncMeta), idbSet('coachLocal', coachLocal)]);
       } else {
-        push = true;
+        shouldPush = true;
       }
     }
 
-    if (push || syncMeta.dirty) {
-      const res = await pushToGitHub(data, syncMeta.sha, cfg);
+    if (shouldPush || syncMeta.dirty) {
+      const res = await pushToGitHub(data, syncMeta.sha, cfg, knownRemoteData);
       data = migrateData(res.data);
+      if (res.merged) {
+        hydrateCoachLocalFromData();
+        remoteMerged = true;
+      }
       syncMeta.sha = res.sha;
-      syncMeta.dirty = false;
+      const mutatedDuringFlight = hasMutatedSinceSnapshot();
+      syncMeta.dirty = mutatedDuringFlight;
       syncMeta.lastSyncedAt = new Date().toISOString();
-      await Promise.all([idbSet('appData', data), idbSet('syncMeta', syncMeta)]);
+      await Promise.all([idbSet('appData', data), idbSet('syncMeta', syncMeta), idbSet('coachLocal', coachLocal)]);
+      if (mutatedDuringFlight) scheduleSyncPush();
     } else {
       syncMeta.lastSyncedAt = new Date().toISOString();
       await idbSet('syncMeta', syncMeta);
@@ -253,20 +338,25 @@ async function syncWithGitHub({ pull = false, push = false, toastEl = null } = {
 
     ui.syncState = 'synced';
     updateSyncIndicators();
-    render();
-    if (toastEl) toastEl.textContent = 'Synced with private GitHub repo.';
+    // Skip full DOM re-render on routine push-only syncs so active text inputs never flicker or wipe!
+    if (remoteMerged) render();
+    if (runOpts.toastEl) runOpts.toastEl.textContent = 'Synced with private GitHub repo.';
     return true;
   } catch (err) {
     if (err.message === 'AUTH_EXPIRED') {
       ui.syncState = 'auth_error';
-      if (toastEl) toastEl.textContent = 'GitHub token expired (401). Paste a valid PAT.';
+      if (runOpts.toastEl) runOpts.toastEl.textContent = 'GitHub token expired (401). Paste a valid PAT.';
     } else {
       ui.syncState = 'error';
-      if (toastEl) toastEl.textContent = `Sync error: ${err.message}`;
+      if (runOpts.toastEl) runOpts.toastEl.textContent = `Sync error: ${err.message}`;
     }
     updateSyncIndicators();
     return false;
   }
+});
+
+function syncWithGitHub(opts = {}) {
+  return syncCoordinator.run(opts);
 }
 
 // ---------- SVG Compass Trajectory Chart (W1..W13 Real Historical Rollup) ----------
@@ -487,7 +577,8 @@ function renderToday() {
   const days7 = getRecentDateKeys(7);
   if (!days7.includes(ui.selectedDate)) ui.selectedDate = dateKey();
 
-  const log = ensureDayLog(data, ui.selectedDate);
+  // Pure read-only view — never mutates data.dailyLogs during render!
+  const log = getDayLogView(data, ui.selectedDate);
   const activeHabits = (data.habitDefs || []).filter((h) => h.active !== false);
   const doneCount = activeHabits.filter((h) => isHabitDone(log, h.id)).length;
   const totalCount = activeHabits.length;
@@ -512,8 +603,8 @@ function renderToday() {
         const hasAny = Boolean(dayLog && ((dayLog.steps || 0) > 0 || activeHabits.some((h) => isHabitDone(dayLog, h.id))));
         const active = dk === ui.selectedDate;
         return `
-          <button type="button" class="day-pill ${active ? 'active' : ''}" data-select-date="${dk}" aria-pressed="${active}">
-            <span class="day-pill-dow">${dow}</span>
+          <button type="button" class="day-pill ${active ? 'active' : ''}" data-select-date="${esc(dk)}" aria-pressed="${active}">
+            <span class="day-pill-dow">${esc(dow)}</span>
             <span>${dt.getDate()}</span>
             <span class="day-pill-dot ${hasAny ? 'has-data' : ''}" aria-hidden="true"></span>
           </button>
@@ -523,11 +614,11 @@ function renderToday() {
 
     <!-- 2. Compact 1-Line Activity Strip -->
     <div class="activity-strip">
-      <span><strong>${stepsVal ? stepsVal.toLocaleString() : '0'}</strong> <span class="muted">steps</span></span>
+      <span><strong>${esc(stepsVal ? stepsVal.toLocaleString() : '0')}</strong> <span class="muted">steps</span></span>
       <span class="activity-sep" aria-hidden="true">|</span>
       <span><strong>${esc(workoutText === 'None' ? 'No workout' : workoutText)}</strong></span>
       <span class="activity-sep" aria-hidden="true">|</span>
-      <button type="button" class="weight-inline-btn" id="edit-weight-btn" title="Tap to adjust weight">${weightVal.toFixed(1)} kg</button>
+      <button type="button" class="weight-inline-btn" id="edit-weight-btn" title="Tap to adjust weight">${esc(weightVal.toFixed(1))} kg</button>
       ${sleepText ? `<span class="activity-sep" aria-hidden="true">|</span><span>${esc(sleepText)}</span>` : ''}
     </div>
 
@@ -535,7 +626,7 @@ function renderToday() {
     <section class="card">
       <div class="row-between">
         <label for="today-focus-input" style="font-size:0.875rem;font-weight:700;">
-          ${ui.selectedDate === dateKey() ? "Today's #1 Personal Focus" : `${fmtShortDate(ui.selectedDate)} Focus`}
+          ${esc(ui.selectedDate === dateKey() ? "Today's #1 Personal Focus" : `${fmtShortDate(ui.selectedDate)} Focus`)}
         </label>
         <button type="button" id="toggle-focus-done" class="btn btn-sm btn-pill ${log.focusDone ? 'btn-ok' : ''}" aria-pressed="${Boolean(log.focusDone)}">
           ${log.focusDone ? '✓ Done' : 'Mark Done'}
@@ -564,14 +655,16 @@ function renderToday() {
           if (!items.length) return '';
           return `
             <div class="pane-stack" style="gap:6px;">
-              <div class="section-eyebrow">${grp}</div>
+              <div class="section-eyebrow">${esc(grp)}</div>
               ${items.map((h) => {
                 const done = isHabitDone(log, h.id);
                 let label = h.label;
                 if (h.id === 'workout' && workoutText !== 'None') label = `Workout (${workoutText})`;
                 if (h.id === 'audioChores') label = `Audio Chores (${windDown})`;
                 if (h.id === 'bedOnTime') {
-                  label = log.sleepBedtime ? `In Bed by ${cutoff} (${log.sleepBedtime})` : `In Bed by ${cutoff}`;
+                  label = log.sleepBedtime
+                    ? `Last Night Sleep ≤${cutoff} (Bed ${log.sleepBedtime}${log.sleepHours ? ` · ${Number(log.sleepHours).toFixed(1)}h` : ''})`
+                    : `Last Night Sleep ≤${cutoff}`;
                 }
                 return `
                   <button type="button" class="habit-row ${done ? 'checked' : ''}" data-toggle-habit="${esc(h.id)}" aria-pressed="${done}">
@@ -591,7 +684,7 @@ function renderToday() {
 // ---------- TAB 3: COACH (Decluttered) ----------
 function renderCoach() {
   const aiReady = isAIConfigured();
-  const todayLog = ensureDayLog(data, dateKey());
+  const todayLog = getDayLogView(data, dateKey());
   const m = computeMetrics(data);
   const steps = Number(todayLog.steps) || 0;
   const wk = getWorkoutLabel(todayLog);
@@ -599,13 +692,18 @@ function renderCoach() {
   const isLateNight = hr < 5;
   const msgCount = (coachLocal.messages || []).length;
   const memCount = (data.coachMemory || []).length;
+  const hasSpeech = typeof window !== 'undefined' && Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+  const currQ = (data.profile?.quarter || '2027-Q1').split('-')[1] || 'Q1';
+  const nextQNum = currQ === 'Q4' ? 1 : (parseInt(currQ.replace('Q', ''), 10) || 1) + 1;
+  const rolloverLabel = `${currQ} → Q${nextQNum} Rollover`;
+
   const pulseText = isLateNight
     ? `It's past midnight (${String(hr).padStart(2, '0')}:${String(new Date().getMinutes()).padStart(2, '0')}). Latest weight: ${m.latestWeight.toFixed(1)} kg · ${m.workoutsWeek}/${m.wkTarget} workouts this week. Wrap up and get to sleep, or dictate a quick update below.`
     : `${steps ? steps.toLocaleString() + ' steps' : '0 steps'}${wk !== 'None' ? ', ' + wk : ''}, ${m.latestWeight.toFixed(1)} kg, and ${m.habitsDoneToday}/${m.activeHabitCount} habits done today. Dictate an update or tap a review chip below.`;
 
   return `
     <div class="coach-wrap">
-      <div class="chat-stream">
+      <div class="chat-stream" role="log" aria-live="polite" aria-label="Coach conversation">
         <!-- Automatic Daily Pulse + Compact / New Chat control -->
         <div class="chat-bubble coach">
           <div class="row-between" style="margin-bottom:4px;">
@@ -661,18 +759,21 @@ function renderCoach() {
 
       <!-- Lightweight Review Chips + Voice/Text Composer -->
       <div class="coach-composer-dock">
+        ${ui.voiceError ? `<p class="text-xs" style="color:var(--err);" role="alert">${esc(ui.voiceError)}</p>` : ''}
         <div class="chip-row">
           <button type="button" class="chip" data-quick-review="weekly">Weekly Review</button>
           <button type="button" class="chip" data-quick-review="monthly">Monthly Review</button>
-          <button type="button" class="chip" data-quick-review="quarterly">Q1 → Q2 Rollover</button>
+          <button type="button" class="chip" data-quick-review="quarterly">${esc(rolloverLabel)}</button>
         </div>
         <form id="coach-form" class="composer-row">
-          <button type="button" id="coach-mic-btn" class="mic-btn ${ui.listening ? 'listening' : ''}" aria-label="Voice input" title="Dictate update">
+          <button type="button" id="coach-mic-btn" class="mic-btn ${ui.listening ? 'listening' : ''}" aria-label="Voice input" aria-pressed="${Boolean(ui.listening)}" title="Dictate update" ${hasSpeech ? '' : 'hidden'}>
             ${ICONS.mic}
           </button>
+          <label for="coach-input" class="sr-only">Message Coach</label>
           <input id="coach-input" class="input input-pill" type="text"
+            value="${esc(ui.coachDraft || '')}"
             placeholder="${ui.coachBusy ? 'Thinking…' : 'Ask Coach or dictate an update...'}"
-            ${ui.coachBusy ? 'disabled' : ''} />
+            ${ui.coachBusy ? 'readonly' : ''} />
           <button type="submit" class="btn btn-sm btn-pill btn-primary" ${ui.coachBusy ? 'disabled' : ''}>Send</button>
         </form>
       </div>
@@ -680,8 +781,19 @@ function renderCoach() {
   `;
 }
 
-// ---------- Render Shell ----------
+// ---------- Render Shell (Preserves Active Text Input Focus & Caret) ----------
 function render() {
+  const activeEl = document.activeElement;
+  const preserveIds = new Set(['today-focus-input', 'coach-input']);
+  const focusedSnapshot = activeEl && preserveIds.has(activeEl.id)
+    ? {
+        id: activeEl.id,
+        value: activeEl.value,
+        selStart: activeEl.selectionStart,
+        selEnd: activeEl.selectionEnd
+      }
+    : null;
+
   const headerDate = document.getElementById('header-date');
   if (headerDate) headerDate.textContent = fmtHeaderMeta();
 
@@ -699,6 +811,21 @@ function render() {
   });
 
   bindMainEvents();
+
+  if (focusedSnapshot) {
+    const nextEl = document.getElementById(focusedSnapshot.id);
+    if (nextEl && !nextEl.disabled) {
+      if (focusedSnapshot.id === 'today-focus-input' && focusInputDebounce) {
+        nextEl.value = focusedSnapshot.value;
+      }
+      try {
+        nextEl.focus({ preventScroll: true });
+        if (typeof focusedSnapshot.selStart === 'number') {
+          nextEl.setSelectionRange(focusedSnapshot.selStart, focusedSnapshot.selEnd ?? focusedSnapshot.selStart);
+        }
+      } catch {}
+    }
+  }
 }
 
 // ---------- Main Events ----------
@@ -765,19 +892,18 @@ function bindMainEvents() {
 
   root.querySelectorAll('[data-chat-rec]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      ui.coachDraft = `Help me address this: ${btn.dataset.chatRec}`;
       ui.tab = 'coach';
       render();
       const inp = document.getElementById('coach-input');
-      if (inp) {
-        inp.value = `Help me address this: ${btn.dataset.chatRec}`;
-        inp.focus();
-      }
+      if (inp) inp.focus();
     });
   });
 
   // Today events
   root.querySelectorAll('[data-select-date]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      flushPendingFocusInput();
       ui.selectedDate = btn.dataset.selectDate;
       render();
     });
@@ -802,20 +928,31 @@ function bindMainEvents() {
 
   const focusInput = root.querySelector('#today-focus-input');
   if (focusInput) {
-    focusInput.addEventListener('change', async () => {
-      const log = ensureDayLog(data, ui.selectedDate);
-      log.adventure = focusInput.value.trim();
-      log.updatedAt = new Date().toISOString();
-      await persistLocal(true);
+    const targetDk = ui.selectedDate;
+    focusInput.addEventListener('input', () => {
+      const val = focusInput.value;
+      clearTimeout(focusInputDebounce);
+      focusInputDebounce = setTimeout(async () => {
+        focusInputDebounce = null;
+        const log = ensureDayLog(data, targetDk);
+        const now = nextMonoIso(log.manualUpdatedAt);
+        log.adventure = val.trim();
+        log.manualUpdatedAt = now;
+        log.updatedAt = now;
+        await persistLocal(true);
+      }, 400);
     });
   }
 
   const focusDoneBtn = root.querySelector('#toggle-focus-done');
   if (focusDoneBtn) {
     focusDoneBtn.addEventListener('click', async () => {
+      flushPendingFocusInput();
       const log = ensureDayLog(data, ui.selectedDate);
+      const now = nextMonoIso(log.manualUpdatedAt);
       log.focusDone = !log.focusDone;
-      log.updatedAt = new Date().toISOString();
+      log.manualUpdatedAt = now;
+      log.updatedAt = now;
       await persistLocal(true);
       render();
     });
@@ -866,14 +1003,23 @@ function bindMainEvents() {
     });
   });
 
+  const coachInput = root.querySelector('#coach-input');
+  if (coachInput) {
+    coachInput.addEventListener('input', () => {
+      ui.coachDraft = coachInput.value;
+    });
+  }
+
   const coachForm = root.querySelector('#coach-form');
   if (coachForm) {
     coachForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const inp = root.querySelector('#coach-input');
-      const txt = inp?.value.trim();
+      const txt = (inp ? inp.value : ui.coachDraft).trim();
       if (!txt || ui.coachBusy) return;
-      inp.value = '';
+      ui.coachDraft = '';
+      ui.voiceError = '';
+      if (inp) inp.value = '';
       submitCoachMessage(txt);
     });
   }
@@ -898,7 +1044,8 @@ function bindMainEvents() {
       const selected = (msg.actions || []).filter((a) => a.checked);
       for (const act of selected) applyProposedAction(data, act);
       msg.status = 'accepted';
-      await Promise.all([persistLocal(true), persistCoachLocal()]);
+      msg.updatedAt = new Date().toISOString();
+      await persistCoachLocal(true);
       render();
     });
   });
@@ -908,10 +1055,26 @@ function bindMainEvents() {
       const msg = coachLocal.messages.find((m) => m.id === btn.dataset.rejectMsg);
       if (!msg || msg.status !== 'pending') return;
       msg.status = 'rejected';
-      await persistCoachLocal();
+      msg.updatedAt = new Date().toISOString();
+      await persistCoachLocal(true);
       render();
     });
   });
+}
+
+function flushPendingFocusInput() {
+  if (!focusInputDebounce) return;
+  clearTimeout(focusInputDebounce);
+  focusInputDebounce = null;
+  const el = document.getElementById('today-focus-input');
+  if (el) {
+    const log = ensureDayLog(data, ui.selectedDate);
+    const now = nextMonoIso(log.manualUpdatedAt);
+    log.adventure = el.value.trim();
+    log.manualUpdatedAt = now;
+    log.updatedAt = now;
+    persistLocal(true);
+  }
 }
 
 async function submitCoachMessage(userText) {
@@ -919,15 +1082,22 @@ async function submitCoachMessage(userText) {
     openSettingsDialog('ai');
     return;
   }
-  coachLocal.messages.push({ id: 'u_' + Date.now(), role: 'user', text: userText });
+  const nowIso = new Date().toISOString();
+  coachLocal.messages.push({ id: 'u_' + Date.now(), role: 'user', text: userText, createdAt: nowIso, updatedAt: nowIso });
+  // Persist user message BEFORE network await so force-quit/offline never loses it
+  await persistCoachLocal(true);
+
   ui.coachBusy = true;
   render();
   const main = document.getElementById('app-main');
   main.scrollTop = main.scrollHeight;
 
+  let hadRealReply = false;
   try {
     const reply = await sendCoachTurn(data, coachLocal.messages.slice(0, -1), userText);
-    coachLocal.messages.push(reply);
+    const rIso = new Date().toISOString();
+    coachLocal.messages.push({ ...reply, createdAt: reply.createdAt || rIso, updatedAt: rIso });
+    hadRealReply = true;
   } catch (err) {
     coachLocal.messages.push({
       id: 'err_' + Date.now(),
@@ -940,7 +1110,7 @@ async function submitCoachMessage(userText) {
     });
   } finally {
     ui.coachBusy = false;
-    await persistCoachLocal();
+    await persistCoachLocal(hadRealReply);
     render();
     main.scrollTop = main.scrollHeight;
   }
@@ -989,33 +1159,62 @@ async function handleCompactChat() {
 function toggleVoiceInput() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
-    window.alert('Voice dictation is not supported in this browser. Type your message instead.');
-    return;
-  }
-  if (ui.listening && recognition) {
-    recognition.stop();
-    ui.listening = false;
+    ui.voiceError = 'Voice dictation is not supported in this browser.';
     render();
     return;
   }
+  if (ui.listening && recognition) {
+    ui.listening = false;
+    try { recognition.stop(); } catch {}
+    render();
+    return;
+  }
+  ui.voiceError = '';
   recognition = new SR();
   recognition.lang = 'en-US';
   recognition.interimResults = false;
   ui.listening = true;
   render();
+
   recognition.onresult = (ev) => {
-    const transcript = ev.results?.[0]?.[0]?.transcript || '';
+    const transcript = (ev.results?.[0]?.[0]?.transcript || '').trim();
     ui.listening = false;
+    if (transcript) {
+      ui.coachDraft = ui.coachDraft ? `${ui.coachDraft.trim()} ${transcript}` : transcript;
+    }
     render();
     const inp = document.getElementById('coach-input');
-    if (inp && transcript) {
-      inp.value = transcript;
+    if (inp) {
       inp.focus();
+      const end = inp.value.length;
+      try { inp.setSelectionRange(end, end); } catch {}
     }
   };
-  recognition.onerror = () => { ui.listening = false; render(); };
-  recognition.onend = () => { ui.listening = false; render(); };
-  recognition.start();
+
+  recognition.onerror = (ev) => {
+    ui.listening = false;
+    if (ev?.error && ev.error !== 'aborted' && ev.error !== 'no-speech') {
+      ui.voiceError = ev.error === 'not-allowed'
+        ? 'Microphone permission blocked. Allow mic access in browser settings.'
+        : `Voice error: ${ev.error}`;
+    }
+    render();
+  };
+
+  // CRITICAL (P0-5): onend ALWAYS fires right after onresult — never re-render and wipe #coach-input if onresult already settled!
+  recognition.onend = () => {
+    if (!ui.listening) return;
+    ui.listening = false;
+    render();
+  };
+
+  try {
+    recognition.start();
+  } catch (err) {
+    ui.listening = false;
+    ui.voiceError = `Could not start microphone: ${err.message || 'error'}`;
+    render();
+  }
 }
 
 // ---------- Dialogs ----------
@@ -1185,10 +1384,29 @@ function wireStaticControls() {
 
   document.querySelectorAll('.nav-pill-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
+      flushPendingFocusInput();
       ui.tab = btn.dataset.tab;
       render();
-      document.getElementById('app-main').scrollTop = 0;
+      const main = document.getElementById('app-main');
+      main.scrollTop = ui.tab === 'coach' ? main.scrollHeight : 0;
     });
+  });
+
+  // Hide floating pill nav while virtual keyboard is open on touch devices
+  const coarseMQ = window.matchMedia && window.matchMedia('(pointer: coarse)');
+  document.addEventListener('focusin', (e) => {
+    if (!coarseMQ?.matches) return;
+    const tag = e.target?.tagName;
+    if ((tag === 'INPUT' || tag === 'TEXTAREA') && !e.target.closest('dialog')) {
+      document.documentElement.classList.add('keyboard-open');
+    }
+  });
+  document.addEventListener('focusout', () => {
+    setTimeout(() => {
+      const a = document.activeElement;
+      const inField = a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && !a.closest('dialog');
+      if (!inField) document.documentElement.classList.remove('keyboard-open');
+    }, 80);
   });
 
   document.getElementById('open-settings-btn').addEventListener('click', () => openSettingsDialog('general'));
@@ -1197,16 +1415,19 @@ function wireStaticControls() {
     btn.addEventListener('click', () => document.getElementById(btn.dataset.closeDlg)?.close());
   });
 
-  // Safari fallback for <dialog closedby="any"> light-dismiss
+  // Safari fallback for <dialog closedby="any"> light-dismiss (Modern Web Guidance)
   if (!('closedBy' in HTMLDialogElement.prototype)) {
-    const outside = (e, dialog) => {
-      const r = dialog.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
     for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
-      let pressedOutside = false;
-      dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, dialog); });
-      dialog.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e, dialog)) dialog.close(); });
+      dialog.addEventListener('click', (event) => {
+        if (event.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        const inside =
+          rect.top <= event.clientY &&
+          event.clientY <= rect.top + rect.height &&
+          rect.left <= event.clientX &&
+          event.clientX <= rect.left + rect.width;
+        if (!inside) dialog.close();
+      });
     }
   }
 
@@ -1411,7 +1632,7 @@ function wireStaticControls() {
     render();
   });
 
-  // GitHub Sync Settings
+  // GitHub Sync Settings + 1-Tap Device Setup Code (Mac 1 <-> Mac 2 <-> Phone)
   document.getElementById('gh-settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     saveGitHubConfig({
@@ -1421,11 +1642,81 @@ function wireStaticControls() {
       branch: 'main',
       token: document.getElementById('gh-token').value.trim()
     });
-    await syncWithGitHub({ pull: true, push: true, toastEl: document.getElementById('settings-toast') });
+    updateSyncIndicators();
+    await syncWithGitHub({ pull: true, push: syncMeta.dirty, toastEl: document.getElementById('settings-toast') });
   });
 
   document.getElementById('gh-push-now-btn').addEventListener('click', async () => {
     await syncWithGitHub({ pull: true, push: true, toastEl: document.getElementById('settings-toast') });
+  });
+
+  async function applyDecodedSetup(rawCode) {
+    const toast = document.getElementById('settings-toast');
+    try {
+      const bundle = decodeSetupCode(rawCode);
+      if (bundle.gh?.owner && bundle.gh?.repo && bundle.gh?.token) {
+        saveGitHubConfig(bundle.gh);
+        document.getElementById('gh-owner').value = bundle.gh.owner;
+        document.getElementById('gh-repo').value = bundle.gh.repo;
+        document.getElementById('gh-token').value = bundle.gh.token;
+      }
+      if (bundle.ai?.apiKey || bundle.ai?.url) {
+        saveAIConfig({ ...loadAIConfig(), ...bundle.ai });
+      }
+      if (bundle.theme?.palette) {
+        applyTheme(bundle.theme.palette, bundle.theme.mode || 'auto');
+      }
+      document.getElementById('setup-paste-row').hidden = true;
+      document.getElementById('setup-code-input').value = '';
+      toast.textContent = 'Device paired! Pulling synced data & Coach chat…';
+      await syncWithGitHub({ pull: true, push: syncMeta.dirty, toastEl: toast });
+      render();
+    } catch {
+      toast.textContent = 'Invalid setup code. Use Copy Setup Code from your first device.';
+    }
+  }
+
+  document.getElementById('copy-setup-code-btn').addEventListener('click', async () => {
+    const toast = document.getElementById('settings-toast');
+    const code = encodeSetupCode({
+      gh: loadGitHubConfig(),
+      ai: loadAIConfig(),
+      theme: loadThemePrefs()
+    });
+    try {
+      await navigator.clipboard.writeText(code);
+      toast.textContent = 'Setup code copied! On Mac #2 or Phone, open ⚙ → Sync → Paste Setup Code.';
+    } catch {
+      const row = document.getElementById('setup-paste-row');
+      const inp = document.getElementById('setup-code-input');
+      row.hidden = false;
+      inp.type = 'text';
+      inp.value = code;
+      inp.select();
+      toast.textContent = 'Copy the highlighted SF1 code above.';
+    }
+  });
+
+  document.getElementById('paste-setup-code-btn').addEventListener('click', async () => {
+    const row = document.getElementById('setup-paste-row');
+    const inp = document.getElementById('setup-code-input');
+    inp.type = 'password';
+    try {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        const clip = (await navigator.clipboard.readText()).trim();
+        if (clip.startsWith('SF1:')) {
+          await applyDecodedSetup(clip);
+          return;
+        }
+      }
+    } catch {}
+    row.hidden = false;
+    inp.focus();
+    document.getElementById('settings-toast').textContent = 'Paste your SF1 setup code into the box above and tap Apply.';
+  });
+
+  document.getElementById('apply-setup-code-btn').addEventListener('click', async () => {
+    await applyDecodedSetup(document.getElementById('setup-code-input').value);
   });
 
   document.getElementById('export-csv-btn').addEventListener('click', () => {
@@ -1451,23 +1742,96 @@ function wireStaticControls() {
     e.target.value = '';
   });
 
-  // Online/Offline & Service Worker Updates
+  // Online/Offline, Foreground Auto-Pull (visibilitychange) & Atomic Service Worker Updates
   window.addEventListener('online', () => {
     updateSyncIndicators();
     if (syncMeta.dirty) syncWithGitHub({ push: true });
   });
   window.addEventListener('offline', updateSyncIndicators);
 
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.addEventListener('message', (ev) => {
-      if (ev.data?.type === 'SW_HTML_UPDATED') {
-        document.getElementById('update-banner').hidden = false;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      // Refresh header/selected date if midnight passed while backgrounded
+      render();
+      if (isGitHubConfigured() && navigator.onLine && (Date.now() - lastAutoPullAt >= 60000)) {
+        lastAutoPullAt = Date.now();
+        syncWithGitHub({ pull: true, push: syncMeta.dirty });
       }
+      if (window.__swRegPromise) {
+        window.__swRegPromise.then((reg) => reg?.update().catch(() => {}));
+      }
+    } else {
+      flushPendingFocusInput();
+      if (pushDebounce) {
+        clearTimeout(pushDebounce);
+        pushDebounce = null;
+        if (syncMeta.dirty) syncWithGitHub({ push: true });
+      }
+    }
+  });
+
+  window.addEventListener('pagehide', () => {
+    flushPendingFocusInput();
+    if (pushDebounce) {
+      clearTimeout(pushDebounce);
+      pushDebounce = null;
+      if (syncMeta.dirty) syncWithGitHub({ push: true });
+    }
+  });
+
+  if ('serviceWorker' in navigator) {
+    const promptSwUpdate = (worker) => {
+      if (!worker) return;
+      waitingSwWorker = worker;
+      document.getElementById('update-banner').hidden = false;
+    };
+
+    if (window.__swRegPromise) {
+      window.__swRegPromise.then((reg) => {
+        if (!reg) return;
+        if (reg.waiting) promptSwUpdate(reg.waiting);
+        reg.addEventListener('updatefound', () => {
+          const installing = reg.installing;
+          if (!installing) return;
+          installing.addEventListener('statechange', () => {
+            if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+              promptSwUpdate(installing);
+            }
+          });
+        });
+      });
+    }
+
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!window.__swHadController) {
+        window.__swHadController = true;
+        return;
+      }
+      if (swReloading) return;
+      swReloading = true;
+      location.reload();
     });
   }
-  document.getElementById('update-refresh-btn').addEventListener('click', () => location.reload());
 
-  // Install Hint
+  document.getElementById('update-refresh-btn').addEventListener('click', () => {
+    if (waitingSwWorker) {
+      waitingSwWorker.postMessage({ type: 'SKIP_WAITING' });
+    } else {
+      location.reload();
+    }
+  });
+
+  // Install Hint (Chromium beforeinstallprompt + iOS Safari Add to Home Screen guidance)
+  const isStandalone = document.documentElement.classList.contains('is-standalone');
+  const isIOS =
+    /iPad|iPhone|iPod/.test(navigator.userAgent || '') ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (!isStandalone && isIOS && !localStorage.getItem(INSTALL_DISMISS_KEY)) {
+    const hintText = document.getElementById('install-hint-text');
+    if (hintText) hintText.textContent = 'On iPhone/iPad: tap Share → Add to Home Screen for full-screen offline launch.';
+    document.getElementById('install-banner').hidden = false;
+  }
+
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     deferredInstallPrompt = e;
@@ -1503,6 +1867,7 @@ async function boot() {
   data = migrateData(storedData || createDefaultData());
   if (storedMeta) syncMeta = { ...syncMeta, ...storedMeta };
   if (storedCoach && Array.isArray(storedCoach.messages)) coachLocal = storedCoach;
+  hydrateCoachLocalFromData();
 
   const prefs = loadThemePrefs();
   applyTheme(prefs.palette || 'teal', prefs.mode || 'auto');
@@ -1511,7 +1876,8 @@ async function boot() {
   render();
 
   if (isGitHubConfigured() && navigator.onLine) {
-    syncWithGitHub({ pull: true, push: false });
+    lastAutoPullAt = Date.now();
+    syncWithGitHub({ pull: true, push: syncMeta.dirty });
   }
 }
 

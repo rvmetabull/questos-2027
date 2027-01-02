@@ -399,3 +399,102 @@ export function triggerDownload(filename, content, mime = 'text/plain;charset=ut
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+// ---------- 1-Tap Clipboard Device Setup Bundle (never placed in URLs/history) ----------
+export function encodeSetupCode({ gh = {}, ai = {}, theme = {} } = {}) {
+  const payload = {
+    v: 1,
+    gh: {
+      owner: String(gh.owner || '').trim(),
+      repo: String(gh.repo || 'questos-2027-data').trim(),
+      path: String(gh.path || 'data.json').trim(),
+      branch: String(gh.branch || 'main').trim(),
+      token: String(gh.token || '').trim()
+    },
+    ai: {
+      provider: String(ai.provider || 'gemini').trim(),
+      url: String(ai.url || '').trim(),
+      model: String(ai.model || 'gemini-helium').trim(),
+      apiKey: String(ai.apiKey || '').trim(),
+      fallbackGroqKey: String(ai.fallbackGroqKey || '').trim()
+    },
+    theme: {
+      palette: String(theme.palette || 'teal').trim(),
+      mode: String(theme.mode || 'auto').trim()
+    }
+  };
+  return 'SF1:' + toBase64Utf8(JSON.stringify(payload));
+}
+
+export function decodeSetupCode(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed.startsWith('SF1:')) throw new Error('INVALID_SETUP_CODE');
+  let parsed;
+  try {
+    parsed = JSON.parse(fromBase64Utf8(trimmed.slice(4)));
+  } catch {
+    throw new Error('INVALID_SETUP_CODE');
+  }
+  if (!parsed || parsed.v !== 1 || typeof parsed.gh !== 'object') {
+    throw new Error('INVALID_SETUP_CODE');
+  }
+  return parsed;
+}
+
+// ---------- Single-Flight Sync Mutex & Mutation Sequence Coordinator ----------
+export function createSyncCoordinator(executeFn) {
+  let mutationSeq = 0;
+  let inFlight = null;
+  let queuedOpts = null;
+
+  function mergeOpts(prev, next) {
+    if (!prev) return { pull: Boolean(next?.pull), push: Boolean(next?.push), toastEl: next?.toastEl || null };
+    return {
+      pull: Boolean(prev.pull || next?.pull),
+      push: Boolean(prev.push || next?.push),
+      toastEl: next?.toastEl || prev.toastEl || null
+    };
+  }
+
+  return {
+    bumpMutation() {
+      mutationSeq += 1;
+      return mutationSeq;
+    },
+    getMutationSeq() {
+      return mutationSeq;
+    },
+    isBusy() {
+      return Boolean(inFlight);
+    },
+    run(opts = {}) {
+      if (inFlight) {
+        queuedOpts = mergeOpts(queuedOpts, opts);
+        return inFlight;
+      }
+      let currentOpts = mergeOpts(null, opts);
+      inFlight = (async () => {
+        let lastResult = false;
+        try {
+          while (currentOpts) {
+            const runOpts = currentOpts;
+            currentOpts = null;
+            const seqSnapshot = mutationSeq;
+            lastResult = await executeFn(runOpts, {
+              seqSnapshot,
+              hasMutatedSinceSnapshot: () => mutationSeq !== seqSnapshot
+            });
+            if (queuedOpts) {
+              currentOpts = queuedOpts;
+              queuedOpts = null;
+            }
+          }
+          return lastResult;
+        } finally {
+          inFlight = null;
+        }
+      })();
+      return inFlight;
+    }
+  };
+}

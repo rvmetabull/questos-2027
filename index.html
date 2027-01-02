@@ -2,41 +2,20 @@
 <html lang="en" data-palette="teal" data-resolved-mode="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://api.github.com https://generativelanguage.googleapis.com https://api.groq.com https://openrouter.ai; base-uri 'self'; form-action 'self';" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="color-scheme" content="light dark" />
   <title>Superfocus</title>
   <meta name="description" content="Personal Life, Health & Creative OS — 90-day Goals Compass, unified Daily Habits, Fitbit auto-sync, and AI Coach." />
   <meta name="theme-color" content="#0F766E" id="meta-theme-color" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Superfocus" />
   <link rel="apple-touch-icon" sizes="180x180" href="icons/icon-180.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
   <link rel="manifest" href="manifest.webmanifest" />
-
-  <!-- Parse-time setup: standalone detection, zero-flash theme restore, early SW registration -->
-  <script>
-    (function () {
-      var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
-      if (standalone) document.documentElement.classList.add('is-standalone');
-
-      try {
-        var prefs = JSON.parse(localStorage.getItem('questos_theme_v1') || '{}');
-        var palette = prefs.palette || 'teal';
-        var mode = prefs.mode || 'auto';
-        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-        var resolved = mode === 'auto' ? (prefersDark ? 'dark' : 'light') : mode;
-        document.documentElement.setAttribute('data-palette', palette);
-        document.documentElement.setAttribute('data-mode', mode);
-        document.documentElement.setAttribute('data-resolved-mode', resolved);
-      } catch (e) {}
-
-      if ('serviceWorker' in navigator) {
-        window.__swPrevScriptURL = navigator.serviceWorker.controller ? navigator.serviceWorker.controller.scriptURL : null;
-        window.__swRegPromise = navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(function () { return null; });
-      }
-    })();
-  </script>
+  <script src="init.js"></script>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -46,7 +25,7 @@
       <div class="brand-group">
         <span id="brand-logo" class="brand-logo" aria-hidden="true"></span>
         <div class="brand-text">
-          <span class="brand-title">Superfocus</span>
+          <h1 class="brand-title">Superfocus</h1>
           <span id="header-date" class="brand-date"></span>
         </div>
       </div>
@@ -96,7 +75,7 @@
   <!-- DIALOG 1: Add / Edit Personal Goal -->
   <dialog id="goal-dialog" closedby="any" aria-labelledby="goal-dlg-title">
     <div class="dlg-head">
-      <h1 id="goal-dlg-title" class="text-sm">Edit Goal</h1>
+      <h2 id="goal-dlg-title" class="text-sm">Edit Goal</h2>
       <button type="button" class="btn btn-sm" data-close-dlg="goal-dialog">Close</button>
     </div>
     <form id="goal-form" class="dlg-body">
@@ -145,7 +124,7 @@
   <!-- DIALOG 2: Add Future Step / Milestone to Goal -->
   <dialog id="step-dialog" closedby="any" aria-labelledby="step-dlg-title">
     <div class="dlg-head">
-      <h1 id="step-dlg-title" class="text-sm">Add Goal Step</h1>
+      <h2 id="step-dlg-title" class="text-sm">Add Goal Step</h2>
       <button type="button" class="btn btn-sm" data-close-dlg="step-dialog">Close</button>
     </div>
     <form id="step-form" class="dlg-body">
@@ -166,7 +145,7 @@
   <!-- DIALOG 3: Add / Manage Daily Habits -->
   <dialog id="habit-dialog" closedby="any" aria-labelledby="habit-dlg-title">
     <div class="dlg-head">
-      <h1 id="habit-dlg-title" class="text-sm">Daily Habits</h1>
+      <h2 id="habit-dlg-title" class="text-sm">Daily Habits</h2>
       <button type="button" class="btn btn-sm" data-close-dlg="habit-dialog">Close</button>
     </div>
     <div class="dlg-body">
@@ -199,7 +178,7 @@
   <dialog id="quarter-dialog" closedby="any" aria-labelledby="quarter-dlg-title">
     <div class="dlg-head">
       <div>
-        <h1 id="quarter-dlg-title" class="text-sm">Rollover to Next Quarter</h1>
+        <h2 id="quarter-dlg-title" class="text-sm">Rollover to Next Quarter</h2>
         <p class="text-xs muted">Snapshots this quarter &amp; keeps all daily logs and completed history.</p>
       </div>
       <button type="button" class="btn btn-sm" data-close-dlg="quarter-dialog">Close</button>
@@ -231,7 +210,7 @@
   <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-dlg-title">
     <div class="dlg-head">
       <div>
-        <h1 id="settings-dlg-title" class="text-sm">Settings</h1>
+        <h2 id="settings-dlg-title" class="text-sm">Settings</h2>
         <p class="text-xs muted">Keys stay strictly on this device.</p>
       </div>
       <button type="button" class="btn btn-sm" data-close-dlg="settings-dialog">Close</button>
@@ -312,9 +291,9 @@
         <button type="submit" class="btn btn-primary btn-full">Save AI Settings</button>
       </form>
 
-      <!-- Pane 3: GitHub Sync & Portable Backup -->
+      <!-- Pane 3: GitHub Sync, 1-Tap Device Pairing & Portable Backup -->
       <div id="set-pane-sync" hidden class="pane-stack">
-        <div id="sync-status-card" class="sync-status-card">
+        <div id="sync-status-card" class="sync-status-card pane-stack" style="gap:6px;">
           <div class="row-gap">
             <span id="sync-status-dot" class="dot" style="background: var(--muted);"></span>
             <div>
@@ -322,7 +301,27 @@
               <div id="sync-status-sub" class="text-xs muted">Connect your private data repo to sync across devices.</div>
             </div>
           </div>
+          <div id="health-sync-sub" class="text-xs muted" hidden></div>
+          <div id="gh-token-warn" class="text-xs" style="color:var(--warn);" hidden>Classic ghp_ token detected. Prefer a repo-scoped fine-grained github_pat_ token.</div>
         </div>
+
+        <!-- 1-Tap Multi-Device Setup Bundle (Mac 1 <-> Mac 2 <-> Phone) -->
+        <div class="sync-status-card pane-stack" style="gap:8px;">
+          <div>
+            <div class="text-xs" style="font-weight:700;">Pair Another Device (Mac #2 or Phone)</div>
+            <div class="text-xs muted">Copies GitHub + Gemini + Theme config via clipboard (never in URLs). Coach chat syncs automatically.</div>
+          </div>
+          <div class="grid-2">
+            <button id="copy-setup-code-btn" type="button" class="btn btn-sm btn-soft">Copy Setup Code</button>
+            <button id="paste-setup-code-btn" type="button" class="btn btn-sm">Paste Setup Code</button>
+          </div>
+          <div id="setup-paste-row" class="composer-row" hidden>
+            <label for="setup-code-input" class="sr-only">Paste SF1 setup code</label>
+            <input id="setup-code-input" class="input" type="password" placeholder="Paste SF1:... code here" autocomplete="off" />
+            <button id="apply-setup-code-btn" type="button" class="btn btn-sm btn-primary">Apply</button>
+          </div>
+        </div>
+
         <form id="gh-settings-form" class="pane-stack">
           <div class="grid-2">
             <label class="field-label" for="gh-owner">GitHub Owner
@@ -344,9 +343,9 @@
           <button id="export-csv-btn" type="button" class="btn btn-sm">Export CSV</button>
           <button id="export-json-btn" type="button" class="btn btn-sm">Export JSON</button>
         </div>
-        <label class="btn btn-sm btn-full" style="cursor:pointer;">
+        <label for="import-json-input" class="btn btn-sm btn-full" style="cursor:pointer;">
           <span>Import JSON Backup</span>
-          <input id="import-json-input" type="file" accept="application/json,.json" hidden />
+          <input id="import-json-input" class="sr-only" type="file" accept="application/json,.json" />
         </label>
       </div>
 

@@ -1,13 +1,14 @@
-// QuestOS 2027 — Offline-First Service Worker (strictly following offline-first-pwa rules)
-// 1. Navigations are CACHE-FIRST (instant <100ms launch even on crawling networks).
-// 2. Freshness is a separate background diff: read cached.clone().text() BEFORE respondWith().
-// 3. Every launched shell asset is precached and versioned together.
+// Superfocus (internal: QuestOS 2027) — Atomic Offline-First Service Worker
+// 1. Navigations are CACHE-FIRST (<100ms offline/LIE-FI launch) without mutating active versioned cache in-place.
+// 2. Updates stage atomically in a new versioned CACHE_NAME and activate only on user-confirmed SKIP_WAITING.
+// 3. Cross-origin API calls (GitHub, Gemini, Groq, OpenRouter) bypass SW completely.
 
-const CACHE_NAME = 'questos-shell-2027-v5';
+const CACHE_NAME = 'questos-shell-2027-v6';
 
 const PRECACHE_URLS = [
   './',
   './index.html',
+  './init.js',
   './styles.css',
   './icons.js',
   './store.js',
@@ -23,10 +24,16 @@ const PRECACHE_URLS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_URLS.map((u) => new Request(u, { cache: 'reload' }))))
-      .then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.addAll(PRECACHE_URLS.map((u) => new Request(u, { cache: 'reload' })))
+    )
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -42,46 +49,20 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
-  // Never intercept cross-origin API calls (GitHub, OpenRouter, Gemini, Groq)
   if (url.origin !== self.location.origin) return;
 
-  // Navigations: strictly CACHE-FIRST + background HTML diff freshness check
+  // Navigations: serve immutable precached index.html immediately (never overwrite index.html against old JS!)
   if (req.mode === 'navigate') {
     event.respondWith((async () => {
       const cache = await caches.open(CACHE_NAME);
       const cached = (await cache.match('./index.html')) || (await cache.match('./'));
-
       if (cached) {
-        // CRITICAL (offline-first-pwa): read cached body BEFORE handing response to respondWith()
-        const servedTextPromise = cached.clone().text();
-        event.waitUntil((async () => {
-          try {
-            const fresh = await fetch('./index.html', { cache: 'no-cache' });
-            if (!fresh || !fresh.ok) return;
-            const freshText = await fresh.clone().text();
-            const servedText = await servedTextPromise;
-            await cache.put('./index.html', fresh.clone());
-            await cache.put('./', fresh);
-            if (freshText !== servedText) {
-              const allClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-              for (const c of allClients) {
-                c.postMessage({ type: 'SW_HTML_UPDATED' });
-              }
-            }
-          } catch {
-            // Offline or slow network failed in background — cached shell already served cleanly
-          }
-        })());
+        // Trigger SW byte-diff update check in background via registration
+        event.waitUntil(self.registration.update().catch(() => {}));
         return cached;
       }
-
-      // Cold first launch before precache settled
       try {
-        const net = await fetch(req);
-        if (net && net.ok) {
-          cache.put('./index.html', net.clone());
-        }
-        return net;
+        return await fetch(req);
       } catch {
         return new Response('Offline — please reconnect once to cache Superfocus.', {
           status: 503,
@@ -92,10 +73,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin static assets: cache-first, fall back to network & cache
+  // Same-origin static assets: strict cache-first (exact URL match, no ignoreSearch poisoning)
   event.respondWith((async () => {
     const cache = await caches.open(CACHE_NAME);
-    const cached = await cache.match(req, { ignoreSearch: true });
+    const cached = await cache.match(req);
     if (cached) return cached;
     try {
       const fresh = await fetch(req);
