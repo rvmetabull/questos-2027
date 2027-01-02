@@ -121,7 +121,7 @@
     </form>
   </dialog>
 
-  <!-- DIALOG 2: Add Future Step / Milestone to Goal -->
+  <!-- DIALOG 2: Add / Edit Step / Milestone on Goal -->
   <dialog id="step-dialog" closedby="any" aria-labelledby="step-dlg-title">
     <div class="dlg-head">
       <h2 id="step-dlg-title" class="text-sm">Add Goal Step</h2>
@@ -129,6 +129,7 @@
     </div>
     <form id="step-form" class="dlg-body">
       <input id="st-goal-id" type="hidden" />
+      <input id="st-step-id" type="hidden" />
       <label class="field-label" for="st-title">Step / Milestone
         <input id="st-title" class="input" type="text" required autofocus placeholder="e.g. Publish Week 2 episode" />
       </label>
@@ -136,13 +137,16 @@
         <input id="st-when" class="input" type="text" placeholder="e.g. Jan W2, Feb, Mar 15" />
       </label>
       <div class="row-between">
-        <button type="button" class="btn" data-close-dlg="step-dialog">Cancel</button>
-        <button type="submit" class="btn btn-primary">Add Step</button>
+        <button id="st-delete-btn" type="button" class="btn btn-err" hidden>Delete</button>
+        <div class="row-gap" style="margin-left:auto;">
+          <button type="button" class="btn" data-close-dlg="step-dialog">Cancel</button>
+          <button id="st-submit-btn" type="submit" class="btn btn-primary">Save Step</button>
+        </div>
       </div>
     </form>
   </dialog>
 
-  <!-- DIALOG 3: Add / Manage Daily Habits -->
+  <!-- DIALOG 3: Add / Edit / Restore Daily Habits -->
   <dialog id="habit-dialog" closedby="any" aria-labelledby="habit-dlg-title">
     <div class="dlg-head">
       <h2 id="habit-dlg-title" class="text-sm">Daily Habits</h2>
@@ -150,7 +154,8 @@
     </div>
     <div class="dlg-body">
       <form id="habit-form" class="pane-stack">
-        <label class="field-label" for="h-label">New Habit Name
+        <input id="h-edit-id" type="hidden" />
+        <label class="field-label" for="h-label"><span id="h-form-label">New Habit Name</span>
           <input id="h-label" class="input" type="text" required autofocus placeholder="e.g. Read 15m, Stretch 10m" />
         </label>
         <div class="grid-2">
@@ -165,11 +170,18 @@
             <select id="h-goal" class="select"></select>
           </label>
         </div>
-        <button type="submit" class="btn btn-primary btn-full">Add Habit</button>
+        <div class="row-gap">
+          <button id="h-cancel-edit-btn" type="button" class="btn" hidden>Cancel Edit</button>
+          <button id="h-submit-btn" type="submit" class="btn btn-primary btn-full">Add Habit</button>
+        </div>
       </form>
       <div class="divider-top pane-stack">
         <div class="text-xs muted" style="font-weight:700;text-transform:uppercase;letter-spacing:0.04em;">Active Habits</div>
         <div id="habit-manage-list" class="pane-stack"></div>
+      </div>
+      <div id="habit-archived-wrap" class="divider-top pane-stack" hidden>
+        <div class="text-xs muted" style="font-weight:700;text-transform:uppercase;letter-spacing:0.04em;">Archived Habits</div>
+        <div id="habit-archived-list" class="pane-stack"></div>
       </div>
     </div>
   </dialog>
@@ -249,7 +261,10 @@
             <label class="field-label" for="t-winddown">Wind-Down Time
               <input id="t-winddown" class="input" type="time" />
             </label>
-            <label class="field-label" for="t-sleep-pct">Sleep Target (%)
+            <label class="field-label" for="t-sleep-hrs">Sleep Goal (hrs)
+              <input id="t-sleep-hrs" class="input" type="number" step="0.1" min="4" max="12" />
+            </label>
+            <label class="field-label" for="t-sleep-pct">Bedtime On-Time (%)
               <input id="t-sleep-pct" class="input" type="number" min="50" max="100" />
             </label>
             <label class="field-label" for="t-wk-target">Workouts / Week
@@ -274,7 +289,7 @@
           </div>
         </div>
         <label class="field-label" for="ai-key">API Key (stored on device only)
-          <input id="ai-key" class="input" type="password" placeholder="AIza... or gsk_... or sk-or-..." autocomplete="off" />
+          <input id="ai-key" class="input" type="password" placeholder="AQ... or AIza... or gsk_... or sk-or-..." autocomplete="off" />
         </label>
         <div class="field-label">
           <div class="row-between">
@@ -287,6 +302,9 @@
         </div>
         <label class="field-label" for="ai-url">Endpoint URL
           <input id="ai-url" class="input" type="url" required />
+        </label>
+        <label class="field-label" for="ai-groq-fallback-key">Optional Groq Fallback Key (auto-retries on 429 / timeout)
+          <input id="ai-groq-fallback-key" class="input" type="password" placeholder="Optional: gsk_... (llama-3.3-70b-versatile)" autocomplete="off" />
         </label>
         <button type="submit" class="btn btn-primary btn-full">Save AI Settings</button>
       </form>
@@ -350,6 +368,61 @@
       </div>
 
       <p id="settings-toast" class="toast" role="status" aria-live="polite"></p>
+    </div>
+  </dialog>
+
+  <!-- DIALOG 6: Native Sleep & Weight Quick-Edit Sheet (Replaces window.prompt) -->
+  <dialog id="vitals-dialog" closedby="any" aria-labelledby="vitals-dlg-title">
+    <div class="dlg-head">
+      <h2 id="vitals-dlg-title" class="text-sm">Edit Sleep &amp; Weight</h2>
+      <button type="button" class="btn btn-sm" data-close-dlg="vitals-dialog">Close</button>
+    </div>
+    <form id="vitals-form" class="dlg-body">
+      <div class="grid-2">
+        <label class="field-label" for="v-sleep-hrs">Sleep Duration (hrs)
+          <input id="v-sleep-hrs" class="input tabular" type="number" step="0.1" min="0.5" max="20" inputmode="decimal" placeholder="e.g. 7.6" />
+        </label>
+        <label class="field-label" for="v-bedtime">Bedtime
+          <input id="v-bedtime" class="input tabular" type="time" />
+        </label>
+      </div>
+      <label class="field-label" for="v-weight">Morning Weight (kg)
+        <input id="v-weight" class="input tabular" type="number" step="0.1" min="25" max="300" inputmode="decimal" placeholder="e.g. 87.0" />
+      </label>
+      <div class="row-between">
+        <button type="button" class="btn" data-close-dlg="vitals-dialog">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Vitals</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- DIALOG 7: Reviews & Coach Memory Slide-Up Drawer -->
+  <dialog id="reviews-dialog" closedby="any" aria-labelledby="reviews-dlg-title">
+    <div class="dlg-head">
+      <div>
+        <h2 id="reviews-dlg-title" class="text-sm">Reviews &amp; Coach Memory</h2>
+        <p class="text-xs muted">Synced in data.json across all your devices.</p>
+      </div>
+      <button type="button" class="btn btn-sm" data-close-dlg="reviews-dialog">Close</button>
+    </div>
+    <div class="dlg-body">
+      <div class="pane-stack">
+        <div id="coach-memory-heading" class="section-eyebrow">Coach Memory (0 / 8)</div>
+        <div id="coach-memory-list" class="pane-stack" style="gap:6px;"></div>
+        <form id="memory-add-form" class="composer-row">
+          <label for="memory-add-input" class="sr-only">Add durable personal memory note</label>
+          <input id="memory-add-input" class="input" type="text" maxlength="120" placeholder="Add durable personal note (max 8)..." />
+          <button type="submit" class="btn btn-sm btn-soft">Add</button>
+        </form>
+      </div>
+      <div class="divider-top pane-stack">
+        <div class="section-eyebrow">Saved Reviews</div>
+        <div id="saved-reviews-list" class="pane-stack" style="gap:8px;"></div>
+      </div>
+      <div id="archived-quarters-wrap" class="divider-top pane-stack" hidden>
+        <div class="section-eyebrow">Archived Quarters</div>
+        <div id="archived-quarters-list" class="pane-stack" style="gap:8px;"></div>
+      </div>
     </div>
   </dialog>
 

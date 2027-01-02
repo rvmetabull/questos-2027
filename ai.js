@@ -1,5 +1,5 @@
-// Superfocus (internal: QuestOS 2027) — Multi-Provider OpenAI-Compatible AI Coach Client (BYOK)
-// Defaults to Google Gemini (gemini-helium) on the free tier + live Load Models + Memory Compaction.
+// Superfocus (internal: QuestOS 2027) — Hardened Multi-Provider AI Coach Client (BYOK)
+// Defaults to Google Gemini (gemini-helium) on the free tier + x-goog-api-key header + optional Groq 429 fallback + safe Memory Compaction.
 
 import {
   computeMetrics,
@@ -11,6 +11,8 @@ import {
 } from './store.js';
 
 const AI_CFG_KEY = 'questos_ai_config_v1';
+const DEFAULT_TIMEOUT_MS = 25000;
+const MODELS_TIMEOUT_MS = 15000;
 
 export const AI_PRESETS = {
   gemini: {
@@ -37,33 +39,67 @@ export const AI_PRESETS = {
 
 export function loadAIConfig() {
   try {
-    const raw = localStorage.getItem(AI_CFG_KEY);
-    if (raw) return JSON.parse(raw);
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(AI_CFG_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        provider: parsed.provider || 'gemini',
+        url: parsed.url || AI_PRESETS.gemini.url,
+        model: parsed.model || AI_PRESETS.gemini.model,
+        apiKey: parsed.apiKey || '',
+        fallbackGroqKey: parsed.fallbackGroqKey || ''
+      };
+    }
   } catch {}
   return {
     provider: 'gemini',
     url: AI_PRESETS.gemini.url,
     model: AI_PRESETS.gemini.model,
-    apiKey: ''
+    apiKey: '',
+    fallbackGroqKey: ''
   };
 }
 
 export function saveAIConfig(cfg) {
-  localStorage.setItem(AI_CFG_KEY, JSON.stringify(cfg));
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem(AI_CFG_KEY, JSON.stringify(cfg));
+  }
 }
 
 export function isAIConfigured(cfg = loadAIConfig()) {
   return Boolean(cfg && cfg.url?.trim() && cfg.model?.trim() && cfg.apiKey?.trim());
 }
 
-// Live model discovery for Gemini / OpenRouter / Groq
+export function getEndpointHostname(urlStr) {
+  try {
+    return new URL(String(urlStr || '').trim()).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function buildTimeoutSignal(ms, externalSignal) {
+  const timeoutSig = AbortSignal.timeout(ms);
+  if (externalSignal && typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([timeoutSig, externalSignal]);
+  }
+  return externalSignal || timeoutSig;
+}
+
+// Live model discovery strictly routed by endpoint hostname (never leaks non-Google keys to googleapis.com!)
 export async function fetchAvailableModels(cfg = loadAIConfig()) {
   const key = (cfg.apiKey || '').trim();
-  const url = (cfg.url || '').trim();
+  const url = (cfg.url || AI_PRESETS.gemini.url).trim();
   if (!key) throw new Error('ENTER_API_KEY_FIRST');
 
-  if (cfg.provider === 'gemini' || url.includes('generativelanguage.googleapis.com')) {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`);
+  const host = getEndpointHostname(url);
+  if (!host) throw new Error('INVALID_ENDPOINT_URL');
+
+  if (host === 'generativelanguage.googleapis.com') {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+      headers: { 'x-goog-api-key': key },
+      signal: buildTimeoutSignal(MODELS_TIMEOUT_MS)
+    });
     if (res.status === 400 || res.status === 401 || res.status === 403) throw new Error('AI_AUTH_ERROR');
     if (!res.ok) throw new Error(`HTTP_${res.status}`);
     const json = await res.json();
@@ -82,14 +118,22 @@ export async function fetchAvailableModels(cfg = loadAIConfig()) {
   }
 
   const modelsUrl = url.replace(/\/chat\/completions\/?$/, '/models');
-  const res = await fetch(modelsUrl, { headers: { Authorization: `Bearer ${key}` } });
+  const res = await fetch(modelsUrl, {
+    headers: { Authorization: `Bearer ${key}` },
+    signal: buildTimeoutSignal(MODELS_TIMEOUT_MS)
+  });
   if (res.status === 401 || res.status === 403) throw new Error('AI_AUTH_ERROR');
   if (!res.ok) throw new Error(`HTTP_${res.status}`);
   const json = await res.json();
   let list = (json.data || []).map((m) => ({ id: m.id, label: m.name ? `${m.id} — ${m.name}` : m.id }));
-  if (url.includes('openrouter.ai')) {
+  if (host.endsWith('openrouter.ai')) {
     const freeOnly = list.filter((m) => m.id.endsWith(':free') || m.id === 'openrouter/free');
-    if (freeOnly.length) list = [{ id: 'openrouter/free', label: 'openrouter/free — Auto Free Router' }, ...freeOnly.filter((m) => m.id !== 'openrouter/free')];
+    if (freeOnly.length) {
+      list = [
+        { id: 'openrouter/free', label: 'openrouter/free — Auto Free Router' },
+        ...freeOnly.filter((m) => m.id !== 'openrouter/free')
+      ];
+    }
   }
   return list.slice(0, 60);
 }
@@ -110,8 +154,7 @@ function sliceRecentObj(obj, count) {
   return out;
 }
 
-export function buildRollingContext(data) {
-  const now = new Date();
+export function buildRollingContext(data, now = new Date()) {
   const today = dateKey(now);
   const { localTime, dayPart } = getLocalClockInfo(now);
 
@@ -122,23 +165,25 @@ export function buildRollingContext(data) {
     if (data.dailyLogs?.[k]) recentLogs14d[k] = data.dailyLogs[k];
   }
 
-  // Cap completed steps per goal (all open steps + last 5 completed + count)
-  const compactGoals = (data.goals || []).map((g) => {
-    const steps = Array.isArray(g.steps) ? g.steps : [];
-    const openSteps = steps.filter((s) => !s.done);
-    const doneSteps = steps.filter((s) => s.done).sort((a, b) => (b.completedAt || '').localeCompare(a.completedAt || ''));
-    return {
-      id: g.id,
-      title: g.title,
-      why: g.why,
-      status: g.status,
-      quarter: g.quarter,
-      metric: g.metric,
-      openSteps,
-      completedCount: doneSteps.length,
-      recentCompletedSteps: doneSteps.slice(0, 5)
-    };
-  });
+  // Cap completed steps per active goal (all open steps + last 5 completed + count)
+  const compactGoals = (data.goals || [])
+    .filter((g) => !g.deletedAt)
+    .map((g) => {
+      const steps = Array.isArray(g.steps) ? g.steps.filter((s) => !s.deletedAt) : [];
+      const openSteps = steps.filter((s) => !s.done);
+      const doneSteps = steps.filter((s) => s.done).sort((a, b) => (b.completedAt || '').localeCompare(a.completedAt || ''));
+      return {
+        id: g.id,
+        title: g.title,
+        why: g.why,
+        status: g.status,
+        quarter: g.quarter,
+        metric: g.metric,
+        openSteps,
+        completedCount: doneSteps.length,
+        recentCompletedSteps: doneSteps.slice(0, 5)
+      };
+    });
 
   // Cap reviews (last 2 weekly, last 1 monthly, last 1 quarterly)
   const recentReviews = {
@@ -158,7 +203,9 @@ export function buildRollingContext(data) {
     profile: data.profile,
     coachMemory: (data.coachMemory || []).slice(0, 8),
     goals: compactGoals,
-    habitDefs: (data.habitDefs || []).filter((h) => h.active !== false).map((h) => ({ id: h.id, label: h.label, group: h.group, goalId: h.goalId })),
+    habitDefs: (data.habitDefs || [])
+      .filter((h) => h.active !== false)
+      .map((h) => ({ id: h.id, label: h.label, group: h.group, goalId: h.goalId })),
     recentLogs14d,
     recentReviews,
     archivedQuartersCount: (data.archivedQuarters || []).length
@@ -167,15 +214,15 @@ export function buildRollingContext(data) {
 
 const SYSTEM_PROMPT = `You are the Superfocus Personal Accountability Coach.
 Tone: Strict, blunt, tough-love accountability. Zero fluff, zero empty cheerleading, zero sugarcoating. Call out excuses, missed targets, and execution gaps directly — and immediately prescribe concrete system fixes (treat slip-ups as system bugs to patch, never vague willpower lectures).
-Scope: Strictly personal life, health, fitness, weight, sleep, family, guitar/hobbies, and creative YouTube goals. NEVER suggest office or corporate work tasks (work is tracked separately in Asana).
+Scope: Strictly personal life, health, fitness, weight, sleep (both duration >=7.5h and bedtime <=10:45 PM), family, guitar/hobbies, and creative YouTube goals. NEVER suggest office or corporate work tasks (work is tracked separately in Asana).
 
 Time-of-day awareness:
 - Check "localTime" and "dayPart" in context!
 - If dayPart is "late_night" (00:00–04:59) or early "morning" (05:00–08:59), do NOT scold the user for having 0 habits/steps logged for "today" yet — evaluate yesterday's completed day and focus on what to execute once today starts (or tell them to get to sleep if it's past bedtime!).
 
 Context provided:
-- 14-day dailyLogs (Fitbit steps/weight/workouts/sleep + habits)
-- quarterWeeklyRollup (W1..W12 pre-aggregated weekly stats for Monthly/Quarterly reviews)
+- 14-day dailyLogs (Fitbit steps/weight/workouts/sleepHours/sleepBedtime + habits)
+- quarterWeeklyRollup (W1..W13 pre-aggregated weekly stats for Monthly/Quarterly reviews)
 - coachMemory (durable personal constraints/facts distilled from past chats)
 - compact goals (openSteps + recentCompletedSteps + completedCount) and recentReviews.
 
@@ -183,16 +230,17 @@ ALWAYS respond with a SINGLE valid JSON object (no markdown fences outside JSON)
 {
   "reply": "Sharp, tough-love 2-4 sentence diagnosis + exact next move.",
   "proposedActions": [
-    /* Include ONLY when the user asks to log habits/activity, set today's focus, add/complete goal steps, tweak targets, remember a lasting constraint, or save a review. */
+    /* Include ONLY when the user asks to log habits/activity/sleep/weight, set today's focus, add/complete goal steps, update episode counter, tweak targets, remember a lasting constraint, or save a review. */
     /* Supported action shapes:
-      {"type":"update_today","label":"Today: Meditation ✓, Guitar 15m ✓","date":"YYYY-MM-DD (optional)","patch":{"meditation":true,"guitar":true,"sunlight":true,"sonTime":true,"audioChores":true,"bedOnTime":true,"weightKg":86.5,"workout":"Walk"}}
+      {"type":"update_today","label":"Today: Meditation ✓, Sleep 7.6h","date":"YYYY-MM-DD (optional)","patch":{"meditation":true,"guitar":true,"sunlight":true,"sonTime":true,"audioChores":true,"bedOnTime":true,"sleepHours":7.6,"sleepBedtime":"22:35","weightKg":86.5,"workout":"Walk"}}
       {"type":"set_focus","label":"Today's Focus -> ...","value":"..."}
       {"type":"add_goal_step","label":"YouTube Goal: + Script Episode #2 (Jan W2)","goalId":"youtube|health|sleep|personal","title":"...","targetWhen":"Jan W2"}
       {"type":"complete_goal_step","label":"Complete step: ...","goalId":"youtube","matchTitle":"..."}
+      {"type":"adjust_goal_counter","label":"YouTube Episodes: +1 published","goalId":"youtube","delta":1}
       {"type":"update_goal","label":"Update Goal status -> Adjust","goalId":"sleep","patch":{"status":"green|yellow|red","title":"...","why":"..."}}
       {"type":"add_habit","label":"Add habit: Read 15m","habitLabel":"Read 15m","group":"Morning|Anytime|Evening","goalId":"personal"}
-      {"type":"update_profile","label":"Target Weight -> 78 kg","patch":{"targetWeightKg":78,"bedtimeCutoff":"22:45","windDownTime":"22:15","workoutsPerWeekTarget":5}}
-      {"type":"update_memory","label":"Save coach memory note","bullets":["Keep existing valid bullets + add new durable personal fact (max 8 bullets)"]}
+      {"type":"update_profile","label":"Target Weight -> 78 kg","patch":{"targetWeightKg":78,"bedtimeCutoff":"22:45","windDownTime":"22:15","sleepTargetHours":7.5,"workoutsPerWeekTarget":5}}
+      {"type":"update_memory","label":"Save coach memory note","bullets":["New durable personal fact (max 8 bullets)"]}
       {"type":"save_review","label":"Save Weekly Review","cadence":"weekly|monthly|quarterly","summary":"...","wins":["..."],"nextFocus":"..."}
     */
   ]
@@ -203,22 +251,25 @@ Rules:
 - Keep action labels crisp for 1-tap Accept/Reject review.
 - If the user asks a pure question with no requested changes, set proposedActions to [].`;
 
-function parseModelJSON(rawText) {
-  const cleaned = (rawText || '').trim();
-  const candidates = [cleaned];
+export function parseModelJSON(rawText, { strictObject = false } = {}) {
+  const cleaned = String(rawText || '').trim();
+  const candidates = [];
   const fence = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fence) candidates.unshift(fence[1].trim());
+  if (fence) candidates.push(fence[1].trim());
+  candidates.push(cleaned);
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace > firstBrace) {
     candidates.push(cleaned.slice(firstBrace, lastBrace + 1));
   }
   for (const c of candidates) {
+    if (!c) continue;
     try {
       const obj = JSON.parse(c);
-      if (obj && typeof obj === 'object') return obj;
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) return obj;
     } catch {}
   }
+  if (strictObject) throw new Error('AI_INVALID_JSON');
   return { reply: cleaned || 'No response returned.', proposedActions: [] };
 }
 
@@ -233,41 +284,107 @@ function hydrateActions(list) {
     }));
 }
 
-async function callChatCompletion(messages, cfg = loadAIConfig()) {
-  if (!isAIConfigured(cfg)) throw new Error('AI_NOT_CONFIGURED');
+async function executeSingleChatCall(messages, targetCfg, { signal, strictObject = false, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  const url = (targetCfg.url || '').trim();
+  const model = (targetCfg.model || '').trim();
+  const key = (targetCfg.apiKey || '').trim();
+  const host = getEndpointHostname(url);
+
   const headers = {
     'Content-Type': 'application/json',
-    Authorization: `Bearer ${cfg.apiKey.trim()}`
+    Authorization: `Bearer ${key}`
   };
-  if (cfg.url.includes('openrouter.ai')) {
-    headers['HTTP-Referer'] = location.origin;
+  if (host.endsWith('openrouter.ai')) {
+    headers['HTTP-Referer'] = typeof location !== 'undefined' ? location.origin : 'https://rvmetabull.github.io';
     headers['X-Title'] = 'Superfocus';
   }
-  const res = await fetch(cfg.url.trim(), {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      model: cfg.model.trim(),
-      temperature: 0.3,
-      messages
-    })
-  });
+
+  const body = {
+    model,
+    response_format: { type: 'json_object' },
+    messages
+  };
+  // Omit temperature on thinking / helium models so reasoning defaults stay fast & valid
+  if (!/helium|thinking|reasoner|^o1|^o3/i.test(model)) {
+    body.temperature = 0.3;
+  }
+
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: buildTimeoutSignal(timeoutMs, signal)
+    });
+  } catch (err) {
+    if (signal?.aborted) throw new Error('AI_CANCELLED');
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') throw new Error('AI_TIMEOUT');
+    throw err;
+  }
+
   if (res.status === 401 || res.status === 403) throw new Error('AI_AUTH_ERROR');
+  if (res.status === 404) throw new Error('AI_MODEL_NOT_FOUND');
   if (res.status === 429) throw new Error('AI_RATE_LIMIT');
+  if (res.status === 400) {
+    const errText = await res.text().catch(() => '');
+    if (/api[_ -]?key|key not valid|invalid key/i.test(errText)) throw new Error('AI_AUTH_ERROR');
+    throw new Error(`AI_BAD_REQUEST: ${errText.slice(0, 140)}`);
+  }
+  if (res.status >= 500) {
+    throw new Error(`AI_UPSTREAM_${res.status}`);
+  }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
     throw new Error(`AI_HTTP_${res.status}: ${errText.slice(0, 140)}`);
   }
+
   const json = await res.json();
   const content = json.choices?.[0]?.message?.content || '';
-  return parseModelJSON(content);
+  return parseModelJSON(content, { strictObject });
 }
 
-export async function sendCoachTurn(data, history, userText, cfg = loadAIConfig()) {
+function isRetryableForFallback(err) {
+  const msg = String(err?.message || '');
+  return msg === 'AI_RATE_LIMIT' || msg === 'AI_TIMEOUT' || msg.startsWith('AI_UPSTREAM_');
+}
+
+export async function callChatCompletion(messages, cfg = loadAIConfig(), opts = {}) {
+  if (!isAIConfigured(cfg)) throw new Error('AI_NOT_CONFIGURED');
+  try {
+    return await executeSingleChatCall(messages, cfg, opts);
+  } catch (err) {
+    const fallbackKey = (cfg.fallbackGroqKey || '').trim();
+    const primaryHost = getEndpointHostname(cfg.url);
+    if (fallbackKey && primaryHost !== 'api.groq.com' && isRetryableForFallback(err) && !opts.signal?.aborted) {
+      const fallbackRes = await executeSingleChatCall(
+        messages,
+        {
+          url: AI_PRESETS.groq.url,
+          model: AI_PRESETS.groq.model,
+          apiKey: fallbackKey
+        },
+        opts
+      );
+      return { ...fallbackRes, _providerBadge: 'Groq fallback' };
+    }
+    throw err;
+  }
+}
+
+export async function sendCoachTurn(data, history, userText, cfg = loadAIConfig(), opts = {}) {
   const ctx = buildRollingContext(data);
   const trimmedHistory = (history || [])
-    .slice(-8)
-    .map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.text }));
+    .filter((m) => m && typeof m.text === 'string' && !String(m.id || '').startsWith('err_'))
+    .slice(-12)
+    .map((m) => {
+      if (m.role === 'user') return { role: 'user', content: m.text };
+      let note = '';
+      if (Array.isArray(m.actions) && m.actions.length) {
+        note = `\n[Actions ${m.status || 'pending'}: ${m.actions.map((a) => a.label).join('; ')}]`;
+      }
+      return { role: 'assistant', content: `${m.text}${note}` };
+    });
 
   const messages = [
     { role: 'system', content: `${SYSTEM_PROMPT}\n\nLIVE_SUPERFOCUS_CONTEXT:\n${JSON.stringify(ctx)}` },
@@ -275,45 +392,57 @@ export async function sendCoachTurn(data, history, userText, cfg = loadAIConfig(
     { role: 'user', content: userText }
   ];
 
-  const parsed = await callChatCompletion(messages, cfg);
+  const parsed = await callChatCompletion(messages, cfg, opts);
   return {
     id: 'm_' + Date.now(),
     role: 'coach',
     text: parsed.reply || 'Review the proposed updates below.',
     actions: hydrateActions(parsed.proposedActions),
+    providerBadge: parsed._providerBadge || '',
     status: 'pending'
   };
 }
 
-// Distill durable facts from chat history into <=8 memory bullets so chat can reset cleanly
-export async function compactCoachChat(data, history, cfg = loadAIConfig()) {
-  const existing = (data.coachMemory || []).slice(0, 8);
-  const convo = (history || []).map((m) => `${m.role === 'user' ? 'USER' : 'COACH'}: ${m.text}`).join('\n');
+// Non-destructive chat compaction: aborts cleanly on malformed JSON / empty bullets without wiping chat or existing memory
+export async function compactCoachChat(data, history, cfg = loadAIConfig(), opts = {}) {
+  const existing = (data.coachMemory || []).map((b) => String(b || '').trim()).filter(Boolean).slice(0, 8);
+  const cleanHistory = (history || []).filter((m) => m && m.text && !String(m.id || '').startsWith('err_'));
+  const convo = cleanHistory.map((m) => `${m.role === 'user' ? 'USER' : 'COACH'}: ${m.text}`).join('\n');
   if (!convo.trim()) return { bullets: existing, summary: 'Chat cleared.' };
 
   const prompt = `Compress the durable personal facts, constraints, preferences, and recurring patterns from EXISTING_MEMORY and RECENT_CHAT into AT MOST 8 short, crisp bullet points (<=15 words each).
-Drop transient day-to-day chatter or numbers already tracked in dailyLogs (steps, weight). Keep lasting facts (e.g. injuries, travel dates, preferred workouts, bedtime bottlenecks, creative commitments).
-Return ONLY valid JSON: {"bullets":["..."],"summary":"1-sentence confirmation of what was saved to memory."}`;
+Drop transient day-to-day chatter or numbers already tracked in dailyLogs (steps, weight). Keep all still-valid EXISTING_MEMORY facts plus new lasting facts (injuries, travel dates, preferred workouts, bedtime bottlenecks, creative commitments).
+Return ONLY a valid JSON object: {"bullets":["..."],"summary":"1-sentence confirmation of what was saved to memory."}`;
 
-  const parsed = await callChatCompletion([
-    { role: 'system', content: prompt },
-    { role: 'user', content: `EXISTING_MEMORY:\n${JSON.stringify(existing)}\n\nRECENT_CHAT:\n${convo}` }
-  ], cfg);
+  const parsed = await callChatCompletion(
+    [
+      { role: 'system', content: prompt },
+      { role: 'user', content: `EXISTING_MEMORY:\n${JSON.stringify(existing)}\n\nRECENT_CHAT:\n${convo}` }
+    ],
+    cfg,
+    { ...opts, strictObject: true }
+  );
 
-  const bullets = Array.isArray(parsed.bullets)
-    ? parsed.bullets.map((b) => String(b || '').trim()).filter(Boolean).slice(0, 8)
-    : existing;
+  if (!Array.isArray(parsed.bullets)) {
+    throw new Error('AI_INVALID_COMPACTION');
+  }
+  const incoming = parsed.bullets.map((b) => String(b || '').trim()).filter(Boolean);
+  if (!incoming.length && existing.length) {
+    throw new Error('AI_EMPTY_COMPACTION');
+  }
+  // Non-destructive merge: preserve existing bullets if capacity remains so prior constraints aren't silently dropped
+  const merged = Array.from(new Set([...incoming, ...existing])).slice(0, 8);
 
   return {
-    bullets,
-    summary: parsed.summary || `Compacted chat into ${bullets.length} memory notes.`
+    bullets: merged,
+    summary: parsed.summary || `Compacted chat into ${merged.length} memory notes.`
   };
 }
 
 export function buildClipboardPrompt(data, reviewType = 'weekly') {
   const ctx = buildRollingContext(data);
   return `Act as a strict, blunt, tough-love Personal Life & Health Coach (zero fluff, zero office/work tasks). Run a concise ${reviewType} review of my Superfocus data below:
-1. Call out any misses in weight pace, workouts, or ≤10:45 PM sleep and give the exact system fix.
+1. Call out any misses in weight pace, workouts, sleep duration (>=${data?.profile?.sleepTargetHours || 7.5}h), or <=${data?.profile?.bedtimeCutoff || '22:45'} bedtime and give the exact system fix.
 2. Audit my personal goals & completed steps honestly.
 3. Give the single highest-leverage personal focus for the next 7 days.
 

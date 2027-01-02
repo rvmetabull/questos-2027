@@ -1,6 +1,7 @@
 // Superfocus (internal: QuestOS 2027) — Clean 3-Tab Personal OS Controller
 import { ICONS } from './icons.js';
 import {
+  CORE_GOAL_IDS,
   applyProposedAction,
   computeCompassGeometry,
   computeMetrics,
@@ -16,6 +17,7 @@ import {
   getWorkoutLabel,
   idbGet,
   idbSet,
+  isBedtimeOnTime,
   isHabitDone,
   migrateData,
   nextMonoIso,
@@ -42,6 +44,7 @@ import {
   buildClipboardPrompt,
   compactCoachChat,
   fetchAvailableModels,
+  getEndpointHostname,
   isAIConfigured,
   loadAIConfig,
   saveAIConfig,
@@ -84,6 +87,9 @@ let deferredInstallPrompt = null;
 let recognition = null;
 let waitingSwWorker = null;
 let swReloading = false;
+let coachAbortController = null;
+let goalDeleteArmed = false;
+let goalDeleteConfirmTimer = null;
 
 // ---------- Helpers ----------
 function esc(str) {
@@ -435,7 +441,16 @@ function renderGoals() {
       pct = Math.min(100, Math.round((currCount / target) * 100));
       const expectedByNow = Math.floor((qp.dayNum / qp.totalDays) * target);
       computedStatus = currCount >= Math.max(0, expectedByNow - 1) ? 'green' : currCount >= Math.max(0, expectedByNow - 3) ? 'yellow' : 'red';
-      summaryHtml = `<span class="muted"><strong>${currCount} / ${target}</strong> ${esc(g.metric?.unit || 'episodes')}</span>`;
+      summaryHtml = `
+        <span class="row-gap">
+          <span class="counter-pill tabular">
+            <button type="button" class="counter-step-btn" data-counter-delta="${esc(g.id)}|-1" aria-label="Decrease ${esc(g.title)} count">−</button>
+            <span>${currCount}/${target}</span>
+            <button type="button" class="counter-step-btn" data-counter-delta="${esc(g.id)}|1" aria-label="Increase ${esc(g.title)} count">+</button>
+          </span>
+          <span class="muted">${esc(g.metric?.unit || 'episodes')}</span>
+        </span>
+      `;
     } else {
       pct = steps.length ? Math.round((doneSteps.length / steps.length) * 100) : 0;
       barCls = 'ok';
@@ -477,7 +492,10 @@ function renderGoals() {
                     ${s.targetWhen ? `<span class="text-xs muted"> · ${esc(s.targetWhen)}</span>` : ''}
                   </span>
                 </button>
-                <button type="button" class="pin-today-btn" data-pin-today="${esc(s.title)}" title="Set as Today's #1 Personal Focus">→ Today</button>
+                <div class="row-gap" style="gap:4px;flex-shrink:0;">
+                  <button type="button" class="pin-today-btn" data-pin-today="${esc(s.title)}" title="Set as Today's #1 Personal Focus">→ Today</button>
+                  <button type="button" class="icon-mini-btn" data-edit-step="${esc(g.id)}|${esc(s.id)}" aria-label="Edit step ${esc(s.title)}" title="Edit or delete step">✎</button>
+                </div>
               </div>
             `).join('')}
           </div>
@@ -485,7 +503,7 @@ function renderGoals() {
 
         ${doneSteps.length ? `
           <div>
-            <button type="button" class="btn-ghost" style="padding-left:0;color:var(--muted);" data-toggle-completed="${esc(g.id)}">
+            <button type="button" class="btn-ghost" style="padding-left:0;color:var(--muted);" data-toggle-completed="${esc(g.id)}" aria-expanded="${showCompleted}">
               Completed (${doneSteps.length}) ${showCompleted ? '▴' : '▾'}
             </button>
             ${showCompleted ? `
@@ -514,7 +532,10 @@ function renderGoals() {
           <h2>${esc(data.profile?.quarter || '2027-Q1')} Compass</h2>
           <p class="text-xs muted tabular">${qp.startsInDays > 0 ? `Starts in ${qp.startsInDays}d` : `Day ${qp.dayNum} of ${qp.totalDays} · ${qp.daysLeft} days left`}</p>
         </div>
-        <span class="pill ${overall.cls}"><span class="dot" style="background:${overall.dot};"></span>${overall.label}</span>
+        <div class="row-gap" style="gap:6px;">
+          <button type="button" class="btn-ghost" id="open-reviews-from-goals" style="border:1px solid var(--border);border-radius:999px;padding:3px 9px;">Reviews &amp; Memory</button>
+          <span class="pill ${overall.cls}"><span class="dot" style="background:${overall.dot};"></span>${overall.label}</span>
+        </div>
       </div>
 
       ${renderCompassSVG(qp, m, rollup)}
@@ -551,8 +572,8 @@ function renderGoals() {
     ${showRec ? `
       <section class="card card-rec ${rec.tone === 'accent' ? 'accent' : ''}">
         <div class="row-between">
-          <span class="section-eyebrow" style="color:${rec.tone === 'accent' ? 'var(--accent-fg)' : 'var(--warn)'};">Recommendation</span>
-          <span class="text-xs muted">${esc(rec.tag)}</span>
+          <span class="section-eyebrow" style="color:${rec.tone === 'accent' ? 'var(--accent-fg)' : 'var(--warn)'};">Recommendation · ${esc(rec.tag)}</span>
+          <button type="button" class="icon-mini-btn" data-dismiss-rec="${esc(rec.id)}" aria-label="Dismiss recommendation" title="Dismiss">✕</button>
         </div>
         <p class="text-xs" style="line-height:1.45;">${esc(rec.text)}</p>
         <div class="grid-2">
@@ -587,11 +608,20 @@ function renderToday() {
   const stepsVal = Number(log.steps) || 0;
   const workoutText = getWorkoutLabel(log);
   const weightVal = typeof log.weightKg === 'number' && log.weightKg > 20 ? log.weightKg : getLatestKnownWeight(data);
-  const sleepText = log.sleepHours ? `${Number(log.sleepHours).toFixed(1)}h sleep` : '';
+  const sleepPillText = log.sleepHours
+    ? `${Number(log.sleepHours).toFixed(1)}h sleep`
+    : (log.sleepBedtime ? `Bed ${log.sleepBedtime}` : 'Log sleep');
   const windDown = data.profile?.windDownTime || '22:15';
   const cutoff = data.profile?.bedtimeCutoff || '22:45';
 
-  const groups = ['Morning', 'Anytime', 'Evening'];
+  const lastNightHabits = activeHabits.filter((h) => h.id === 'bedOnTime');
+  const dayHabits = activeHabits.filter((h) => h.id !== 'bedOnTime' && (h.group || 'Anytime') !== 'Evening');
+  const eveningHabits = activeHabits.filter((h) => h.id !== 'bedOnTime' && h.group === 'Evening');
+  const sections = [
+    { title: 'Last Night (Auto-Synced)', items: lastNightHabits },
+    { title: 'Morning & Anytime', items: dayHabits },
+    { title: "Tonight's Wind-Down", items: eveningHabits }
+  ];
 
   return `
     <!-- 1. 7-Day Horizontal Date Strip -->
@@ -612,14 +642,15 @@ function renderToday() {
       }).join('')}
     </div>
 
-    <!-- 2. Compact 1-Line Activity Strip -->
-    <div class="activity-strip">
+    <!-- 2. Compact Activity & Editable Sleep/Weight Vitals Strip -->
+    <div class="activity-strip" style="flex-wrap:wrap;">
       <span><strong>${esc(stepsVal ? stepsVal.toLocaleString() : '0')}</strong> <span class="muted">steps</span></span>
-      <span class="activity-sep" aria-hidden="true">|</span>
+      <span class="activity-sep" aria-hidden="true">·</span>
       <span><strong>${esc(workoutText === 'None' ? 'No workout' : workoutText)}</strong></span>
-      <span class="activity-sep" aria-hidden="true">|</span>
-      <button type="button" class="weight-inline-btn" id="edit-weight-btn" title="Tap to adjust weight">${esc(weightVal.toFixed(1))} kg</button>
-      ${sleepText ? `<span class="activity-sep" aria-hidden="true">|</span><span>${esc(sleepText)}</span>` : ''}
+      <div class="row-gap" style="gap:6px;margin-left:auto;">
+        <button type="button" class="vitals-pill accent" data-open-vitals="sleep" aria-label="Edit sleep hours and bedtime">${esc(sleepPillText)} ✎</button>
+        <button type="button" class="vitals-pill" data-open-vitals="weight" aria-label="Edit morning weight">${esc(weightVal.toFixed(1))} kg ✎</button>
+      </div>
     </div>
 
     <!-- 3. Editable Personal Focus -->
@@ -637,34 +668,38 @@ function renderToday() {
         value="${esc(log.adventure || '')}" />
     </section>
 
-    <!-- 4. ONE Unified Daily Habits Card -->
+    <!-- 4. ONE Unified Daily Habits Card (Last Night vs Day vs Tonight's Wind-Down) -->
     <section class="card">
       <div class="row-between">
         <div>
           <h2>Daily Habits</h2>
           <p class="text-xs muted tabular">${doneCount} of ${totalCount} completed</p>
         </div>
-        <button type="button" class="btn-ghost" id="btn-manage-habits">+ Add Habit</button>
+        <button type="button" class="btn-ghost" id="btn-manage-habits">+ Add / Edit</button>
       </div>
 
       <div class="bar-track"><div class="bar-fill ok" style="width:${Math.max(4, habitPct)}%;"></div></div>
 
       <div class="pane-stack" style="gap:12px;">
-        ${groups.map((grp) => {
-          const items = activeHabits.filter((h) => (h.group || 'Anytime') === grp);
-          if (!items.length) return '';
+        ${sections.map((sec) => {
+          if (!sec.items.length) return '';
           return `
             <div class="pane-stack" style="gap:6px;">
-              <div class="section-eyebrow">${esc(grp)}</div>
-              ${items.map((h) => {
+              <div class="section-eyebrow">${esc(sec.title)}</div>
+              ${sec.items.map((h) => {
                 const done = isHabitDone(log, h.id);
                 let label = h.label;
                 if (h.id === 'workout' && workoutText !== 'None') label = `Workout (${workoutText})`;
                 if (h.id === 'audioChores') label = `Audio Chores (${windDown})`;
                 if (h.id === 'bedOnTime') {
-                  label = log.sleepBedtime
-                    ? `Last Night Sleep ≤${cutoff} (Bed ${log.sleepBedtime}${log.sleepHours ? ` · ${Number(log.sleepHours).toFixed(1)}h` : ''})`
-                    : `Last Night Sleep ≤${cutoff}`;
+                  if (log.sleepHours || log.sleepBedtime) {
+                    const parts = [];
+                    if (log.sleepHours) parts.push(`Slept ${Number(log.sleepHours).toFixed(1)}h`);
+                    if (log.sleepBedtime) parts.push(`Bed ${log.sleepBedtime}`);
+                    label = `${parts.join(' · ')} (≤${cutoff})`;
+                  } else {
+                    label = `Bed ≤${cutoff} (auto-synced or tap)`;
+                  }
                 }
                 return `
                   <button type="button" class="habit-row ${done ? 'checked' : ''}" data-toggle-habit="${esc(h.id)}" aria-pressed="${done}">
@@ -701,23 +736,29 @@ function renderCoach() {
     ? `It's past midnight (${String(hr).padStart(2, '0')}:${String(new Date().getMinutes()).padStart(2, '0')}). Latest weight: ${m.latestWeight.toFixed(1)} kg · ${m.workoutsWeek}/${m.wkTarget} workouts this week. Wrap up and get to sleep, or dictate a quick update below.`
     : `${steps ? steps.toLocaleString() + ' steps' : '0 steps'}${wk !== 'None' ? ', ' + wk : ''}, ${m.latestWeight.toFixed(1)} kg, and ${m.habitsDoneToday}/${m.activeHabitCount} habits done today. Dictate an update or tap a review chip below.`;
 
+  const ghConnected = isGitHubConfigured();
+
   return `
     <div class="coach-wrap">
       <div class="chat-stream" role="log" aria-live="polite" aria-label="Coach conversation">
-        <!-- Automatic Daily Pulse + Compact / New Chat control -->
+        <!-- Cross-Device Continuity & Reviews/Memory Bar -->
+        <div class="activity-strip">
+          <span class="text-xs muted">${ghConnected ? '● Thread synced across devices' : '● Local thread (pair in ⚙)'}</span>
+          <button type="button" class="btn-ghost" id="open-reviews-from-coach" style="padding:1px 6px;">Memory (${memCount}) &amp; Reviews</button>
+        </div>
+
+        <!-- Automatic Daily Pulse -->
         <div class="chat-bubble coach">
           <div class="row-between" style="margin-bottom:4px;">
             <span class="text-xs" style="font-weight:700;color:var(--accent-fg);">Daily Pulse · ${esc(fmtShortDate(dateKey()))}</span>
-            <div class="row-gap" style="gap:4px;">
-              ${memCount ? `<span class="text-xs muted" title="${esc((data.coachMemory || []).join(' • '))}">${memCount} mem</span>` : ''}
-              ${msgCount > 0 ? `<button type="button" class="btn-ghost" id="btn-compact-chat" style="padding:1px 6px;" ${ui.coachBusy ? 'disabled' : ''}>${msgCount >= 12 ? 'Compact Now' : 'Compact'}</button>` : ''}
-            </div>
+            ${m.avgSleepHours7d !== null ? `<span class="text-xs muted tabular">${m.avgSleepHours7d.toFixed(1)}h sleep avg</span>` : ''}
           </div>
           <p>${esc(pulseText)}</p>
         </div>
 
         ${(coachLocal.messages || []).map((msg) => `
           <div class="chat-bubble ${msg.role === 'user' ? 'user' : 'coach'}">
+            ${msg.providerBadge ? `<div style="margin-bottom:4px;"><span class="pill st-accent">${esc(msg.providerBadge)}</span></div>` : ''}
             <p style="white-space:pre-wrap;">${esc(msg.text)}</p>
             ${msg.actions && msg.actions.length ? `
               <div class="diff-box">
@@ -757,13 +798,16 @@ function renderCoach() {
         ` : ''}
       </div>
 
-      <!-- Lightweight Review Chips + Voice/Text Composer -->
+      <!-- Docked Review Chips + Compact Button + Voice/Text Composer -->
       <div class="coach-composer-dock">
         ${ui.voiceError ? `<p class="text-xs" style="color:var(--err);" role="alert">${esc(ui.voiceError)}</p>` : ''}
-        <div class="chip-row">
-          <button type="button" class="chip" data-quick-review="weekly">Weekly Review</button>
-          <button type="button" class="chip" data-quick-review="monthly">Monthly Review</button>
-          <button type="button" class="chip" data-quick-review="quarterly">${esc(rolloverLabel)}</button>
+        <div class="row-between" style="flex-wrap:wrap;gap:6px;">
+          <div class="chip-row">
+            <button type="button" class="chip" data-quick-review="weekly">Weekly</button>
+            <button type="button" class="chip" data-quick-review="monthly">Monthly</button>
+            <button type="button" class="chip" id="coach-open-rollover-btn">${esc(rolloverLabel)}</button>
+          </div>
+          ${msgCount > 0 ? `<button type="button" class="chip" id="btn-compact-chat" title="Summarize durable facts into Memory & reset thread" ${ui.coachBusy ? 'disabled' : ''}>${msgCount >= 10 ? 'Compact Now' : 'Compact'}</button>` : ''}
         </div>
         <form id="coach-form" class="composer-row">
           <button type="button" id="coach-mic-btn" class="mic-btn ${ui.listening ? 'listening' : ''}" aria-label="Voice input" aria-pressed="${Boolean(ui.listening)}" title="Dictate update" ${hasSpeech ? '' : 'hidden'}>
@@ -774,7 +818,9 @@ function renderCoach() {
             value="${esc(ui.coachDraft || '')}"
             placeholder="${ui.coachBusy ? 'Thinking…' : 'Ask Coach or dictate an update...'}"
             ${ui.coachBusy ? 'readonly' : ''} />
-          <button type="submit" class="btn btn-sm btn-pill btn-primary" ${ui.coachBusy ? 'disabled' : ''}>Send</button>
+          ${ui.coachBusy
+            ? `<button type="button" id="coach-cancel-btn" class="btn btn-sm btn-pill btn-err">Cancel</button>`
+            : `<button type="submit" class="btn btn-sm btn-pill btn-primary">Send</button>`}
         </form>
       </div>
     </div>
@@ -836,12 +882,31 @@ function bindMainEvents() {
   const addGoalBtn = root.querySelector('#btn-add-goal');
   if (addGoalBtn) addGoalBtn.addEventListener('click', () => openGoalDialog(null));
 
+  const openRevGoalsBtn = root.querySelector('#open-reviews-from-goals');
+  if (openRevGoalsBtn) openRevGoalsBtn.addEventListener('click', openReviewsDialog);
+
   root.querySelectorAll('[data-edit-goal]').forEach((btn) => {
     btn.addEventListener('click', () => openGoalDialog(btn.dataset.editGoal));
   });
 
   root.querySelectorAll('[data-add-step]').forEach((btn) => {
-    btn.addEventListener('click', () => openStepDialog(btn.dataset.addStep));
+    btn.addEventListener('click', () => openStepDialog(btn.dataset.addStep, null));
+  });
+
+  root.querySelectorAll('[data-edit-step]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const [gid, sid] = btn.dataset.editStep.split('|');
+      openStepDialog(gid, sid);
+    });
+  });
+
+  root.querySelectorAll('[data-counter-delta]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const [gid, deltaStr] = btn.dataset.counterDelta.split('|');
+      applyProposedAction(data, { type: 'adjust_goal_counter', goalId: gid, delta: Number(deltaStr) || 0 });
+      await persistLocal(true);
+      render();
+    });
   });
 
   root.querySelectorAll('[data-toggle-step]').forEach((btn) => {
@@ -850,8 +915,11 @@ function bindMainEvents() {
       const g = (data.goals || []).find((x) => x.id === gid);
       const s = g?.steps?.find((x) => x.id === sid);
       if (!s) return;
+      const now = nextMonoIso(s.updatedAt || g.updatedAt);
       s.done = !s.done;
-      s.completedAt = s.done ? new Date().toISOString() : null;
+      s.completedAt = s.done ? now : null;
+      s.updatedAt = now;
+      g.updatedAt = now;
       await persistLocal(true);
       render();
     });
@@ -868,12 +936,21 @@ function bindMainEvents() {
   root.querySelectorAll('[data-pin-today]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const log = ensureDayLog(data, dateKey());
+      const now = nextMonoIso(log.manualUpdatedAt);
       log.adventure = btn.dataset.pinToday;
       log.focusDone = false;
-      log.updatedAt = new Date().toISOString();
+      log.manualUpdatedAt = now;
+      log.updatedAt = now;
       ui.selectedDate = dateKey();
       ui.tab = 'today';
       await persistLocal(true);
+      render();
+    });
+  });
+
+  root.querySelectorAll('[data-dismiss-rec]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ui.dismissedRecIds[btn.dataset.dismissRec] = true;
       render();
     });
   });
@@ -909,22 +986,9 @@ function bindMainEvents() {
     });
   });
 
-  const weightBtn = root.querySelector('#edit-weight-btn');
-  if (weightBtn) {
-    weightBtn.addEventListener('click', async () => {
-      const log = ensureDayLog(data, ui.selectedDate);
-      const curr = typeof log.weightKg === 'number' ? log.weightKg : getLatestKnownWeight(data);
-      const entered = window.prompt(`Weight (kg) for ${fmtShortDate(ui.selectedDate)}:`, curr.toFixed(1));
-      if (entered === null) return;
-      const num = parseFloat(entered);
-      if (!Number.isNaN(num) && num >= 25 && num <= 250) {
-        log.weightKg = Math.round(num * 10) / 10;
-        log.updatedAt = new Date().toISOString();
-        await persistLocal(true);
-        render();
-      }
-    });
-  }
+  root.querySelectorAll('[data-open-vitals]').forEach((btn) => {
+    btn.addEventListener('click', () => openVitalsDialog(btn.dataset.openVitals));
+  });
 
   const focusInput = root.querySelector('#today-focus-input');
   if (focusInput) {
@@ -973,6 +1037,19 @@ function bindMainEvents() {
   if (manageHabitsBtn) manageHabitsBtn.addEventListener('click', openHabitDialog);
 
   // Coach events
+  const openRevCoachBtn = root.querySelector('#open-reviews-from-coach');
+  if (openRevCoachBtn) openRevCoachBtn.addEventListener('click', openReviewsDialog);
+
+  const openRolloverCoachBtn = root.querySelector('#coach-open-rollover-btn');
+  if (openRolloverCoachBtn) openRolloverCoachBtn.addEventListener('click', openQuarterDialog);
+
+  const cancelCoachBtn = root.querySelector('#coach-cancel-btn');
+  if (cancelCoachBtn) {
+    cancelCoachBtn.addEventListener('click', () => {
+      if (coachAbortController) coachAbortController.abort();
+    });
+  }
+
   const compactBtn = root.querySelector('#btn-compact-chat');
   if (compactBtn) {
     compactBtn.addEventListener('click', handleCompactChat);
@@ -1088,27 +1165,41 @@ async function submitCoachMessage(userText) {
   await persistCoachLocal(true);
 
   ui.coachBusy = true;
+  coachAbortController = new AbortController();
   render();
   const main = document.getElementById('app-main');
   main.scrollTop = main.scrollHeight;
 
   let hadRealReply = false;
   try {
-    const reply = await sendCoachTurn(data, coachLocal.messages.slice(0, -1), userText);
+    const reply = await sendCoachTurn(data, coachLocal.messages.slice(0, -1), userText, loadAIConfig(), {
+      signal: coachAbortController.signal
+    });
     const rIso = new Date().toISOString();
     coachLocal.messages.push({ ...reply, createdAt: reply.createdAt || rIso, updatedAt: rIso });
     hadRealReply = true;
   } catch (err) {
-    coachLocal.messages.push({
-      id: 'err_' + Date.now(),
-      role: 'coach',
-      text: err.message === 'AI_AUTH_ERROR'
-        ? 'API key rejected (401/403). Check your key & Model ID in Settings → AI Coach (try clicking Load Models).'
-        : `Coach error: ${err.message}`,
-      actions: [],
-      status: 'pending'
-    });
+    if (err.message !== 'AI_CANCELLED') {
+      const msgText =
+        err.message === 'AI_AUTH_ERROR'
+          ? 'API key rejected (400/401/403). Check your key in Settings → AI Coach and tap Load Models.'
+          : err.message === 'AI_MODEL_NOT_FOUND'
+            ? 'Model ID not found (404). Open Settings → AI Coach → tap Load Models to pick a live model.'
+            : err.message === 'AI_RATE_LIMIT'
+              ? 'Free-tier rate limit hit (429). Wait ~30s or paste an optional Groq Fallback Key in Settings → AI Coach.'
+              : err.message === 'AI_TIMEOUT'
+                ? 'Coach request timed out (25s). Retry or add a Groq Fallback Key in Settings → AI Coach.'
+                : `Coach error: ${err.message}`;
+      coachLocal.messages.push({
+        id: 'err_' + Date.now(),
+        role: 'coach',
+        text: msgText,
+        actions: [],
+        status: 'pending'
+      });
+    }
   } finally {
+    coachAbortController = null;
     ui.coachBusy = false;
     await persistCoachLocal(hadRealReply);
     render();
@@ -1123,34 +1214,43 @@ async function handleCompactChat() {
 
   if (!isAIConfigured()) {
     coachLocal.messages = [];
-    await persistCoachLocal();
+    await persistCoachLocal(true);
     render();
     return;
   }
 
   ui.coachBusy = true;
+  coachAbortController = new AbortController();
   render();
   try {
-    const res = await compactCoachChat(data, msgs);
+    const res = await compactCoachChat(data, msgs, loadAIConfig(), { signal: coachAbortController.signal });
+    const nowIso = new Date().toISOString();
     data.coachMemory = res.bullets;
+    data.coachMemoryUpdatedAt = nextMonoIso(data.coachMemoryUpdatedAt, nowIso);
     coachLocal.messages = [{
       id: 'cmp_' + Date.now(),
       role: 'coach',
-      text: `✓ ${res.summary} Thread reset — fresh context ready.`,
+      text: `✓ ${res.summary} Thread compacted — ${res.bullets.length} durable memory notes active.`,
       actions: [],
-      status: 'pending'
+      status: 'pending',
+      createdAt: nowIso,
+      updatedAt: nowIso
     }];
-    await Promise.all([persistLocal(true), persistCoachLocal()]);
+    await persistCoachLocal(true);
   } catch (err) {
-    coachLocal.messages.push({
-      id: 'err_' + Date.now(),
-      role: 'coach',
-      text: `Could not compact with AI (${err.message}).`,
-      actions: [],
-      status: 'pending'
-    });
-    await persistCoachLocal();
+    if (err.message !== 'AI_CANCELLED') {
+      // Non-destructive failure: preserve all existing chat messages & memory untouched!
+      coachLocal.messages.push({
+        id: 'err_' + Date.now(),
+        role: 'coach',
+        text: `Compaction skipped so no history was lost (${err.message}).`,
+        actions: [],
+        status: 'pending'
+      });
+      await persistCoachLocal(false);
+    }
   } finally {
+    coachAbortController = null;
     ui.coachBusy = false;
     render();
   }
@@ -1218,9 +1318,17 @@ function toggleVoiceInput() {
 }
 
 // ---------- Dialogs ----------
+function resetGoalDeleteConfirm() {
+  goalDeleteArmed = false;
+  clearTimeout(goalDeleteConfirmTimer);
+  const delBtn = document.getElementById('g-delete-btn');
+  if (delBtn) delBtn.textContent = 'Delete';
+}
+
 function openGoalDialog(goalId) {
+  resetGoalDeleteConfirm();
   const dlg = document.getElementById('goal-dialog');
-  const g = goalId ? (data.goals || []).find((x) => x.id === goalId) : null;
+  const g = goalId ? (data.goals || []).find((x) => !x.deletedAt && x.id === goalId) : null;
   document.getElementById('goal-dlg-title').textContent = g ? 'Edit Goal' : 'Add Personal Goal';
   document.getElementById('g-id').value = g ? g.id : '';
   document.getElementById('g-title').value = g ? g.title : '';
@@ -1229,51 +1337,207 @@ function openGoalDialog(goalId) {
   document.getElementById('g-status').value = g ? (g.status || 'green') : 'green';
   document.getElementById('g-target-num').value = g?.metric?.target || '';
   document.getElementById('g-target-unit').value = g?.metric?.unit || '';
-  document.getElementById('g-delete-btn').hidden = !g;
+  document.getElementById('g-delete-btn').hidden = !g || CORE_GOAL_IDS.includes(g.id);
   dlg.showModal();
 }
 
-function openStepDialog(goalId) {
+function openStepDialog(goalId, stepId = null) {
   const dlg = document.getElementById('step-dialog');
-  const g = (data.goals || []).find((x) => x.id === goalId);
-  document.getElementById('step-dlg-title').textContent = g ? `Add Step · ${g.title}` : 'Add Goal Step';
+  const g = (data.goals || []).find((x) => !x.deletedAt && x.id === goalId);
+  const s = stepId ? g?.steps?.find((x) => !x.deletedAt && x.id === stepId) : null;
+  document.getElementById('step-dlg-title').textContent = s
+    ? `Edit Step · ${g?.title || 'Goal'}`
+    : (g ? `Add Step · ${g.title}` : 'Add Goal Step');
   document.getElementById('st-goal-id').value = goalId;
-  document.getElementById('st-title').value = '';
-  document.getElementById('st-when').value = '';
+  document.getElementById('st-step-id').value = s ? s.id : '';
+  document.getElementById('st-title').value = s ? s.title : '';
+  document.getElementById('st-when').value = s ? (s.targetWhen || '') : '';
+  document.getElementById('st-delete-btn').hidden = !s;
+  document.getElementById('st-submit-btn').textContent = s ? 'Save Changes' : 'Add Step';
   dlg.showModal();
+}
+
+function resetHabitEditForm() {
+  document.getElementById('h-edit-id').value = '';
+  document.getElementById('h-form-label').textContent = 'New Habit Name';
+  document.getElementById('h-label').value = '';
+  document.getElementById('h-group').value = 'Anytime';
+  document.getElementById('h-group').disabled = false;
+  document.getElementById('h-submit-btn').textContent = 'Add Habit';
+  document.getElementById('h-cancel-edit-btn').hidden = true;
 }
 
 function openHabitDialog() {
   const dlg = document.getElementById('habit-dialog');
   const sel = document.getElementById('h-goal');
-  sel.innerHTML = (data.goals || []).map((g) => `<option value="${esc(g.id)}">${esc(g.title)}</option>`).join('');
-  document.getElementById('h-label').value = '';
+  const activeGoals = (data.goals || []).filter((g) => !g.deletedAt);
+  sel.innerHTML = activeGoals.map((g) => `<option value="${esc(g.id)}">${esc(g.title)}</option>`).join('');
+  resetHabitEditForm();
   renderHabitManageList();
   dlg.showModal();
 }
 
 function renderHabitManageList() {
   const list = document.getElementById('habit-manage-list');
-  const active = (data.habitDefs || []).filter((h) => h.active !== false);
+  const archWrap = document.getElementById('habit-archived-wrap');
+  const archList = document.getElementById('habit-archived-list');
+  const all = data.habitDefs || [];
+  const active = all.filter((h) => h.active !== false);
+  const archived = all.filter((h) => h.active === false);
+
   list.innerHTML = active.map((h) => `
     <div class="step-row">
       <div style="min-width:0;">
         <div style="font-weight:600;">${esc(h.label)}</div>
-        <div class="text-xs muted">${esc(h.group || 'Anytime')}</div>
+        <div class="text-xs muted">${esc(h.id === 'bedOnTime' ? 'Last Night (Auto-Synced)' : (h.group || 'Anytime'))}${h.builtin ? ' · Built-in' : ''}</div>
       </div>
-      <button type="button" class="btn-ghost" style="color:var(--err);" data-archive-habit="${esc(h.id)}">Remove</button>
+      <div class="row-gap" style="gap:4px;flex-shrink:0;">
+        <button type="button" class="btn-ghost" data-edit-habit="${esc(h.id)}">Edit</button>
+        <button type="button" class="btn-ghost" style="color:var(--err);" data-archive-habit="${esc(h.id)}">Archive</button>
+      </div>
     </div>
   `).join('');
+
+  archWrap.hidden = archived.length === 0;
+  archList.innerHTML = archived.map((h) => `
+    <div class="step-row">
+      <div style="min-width:0;">
+        <div style="font-weight:600;color:var(--muted);">${esc(h.label)}</div>
+        <div class="text-xs muted">${esc(h.group || 'Anytime')}</div>
+      </div>
+      <button type="button" class="btn-ghost" data-restore-habit="${esc(h.id)}">Restore</button>
+    </div>
+  `).join('');
+
+  list.querySelectorAll('[data-edit-habit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const h = (data.habitDefs || []).find((x) => x.id === btn.dataset.editHabit);
+      if (!h) return;
+      document.getElementById('h-edit-id').value = h.id;
+      document.getElementById('h-form-label').textContent = `Edit Habit${h.builtin ? ' (ID locked)' : ''}`;
+      document.getElementById('h-label').value = h.label;
+      document.getElementById('h-group').value = h.group || 'Anytime';
+      document.getElementById('h-group').disabled = h.id === 'bedOnTime';
+      if (h.goalId) document.getElementById('h-goal').value = h.goalId;
+      document.getElementById('h-submit-btn').textContent = 'Save Habit';
+      document.getElementById('h-cancel-edit-btn').hidden = false;
+      document.getElementById('h-label').focus();
+    });
+  });
 
   list.querySelectorAll('[data-archive-habit]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const h = (data.habitDefs || []).find((x) => x.id === btn.dataset.archiveHabit);
-      if (h) h.active = false;
+      if (h) {
+        h.active = false;
+        h.updatedAt = nextMonoIso(h.updatedAt);
+      }
       await persistLocal(true);
       renderHabitManageList();
       render();
     });
   });
+
+  archList.querySelectorAll('[data-restore-habit]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const h = (data.habitDefs || []).find((x) => x.id === btn.dataset.restoreHabit);
+      if (h) {
+        h.active = true;
+        h.updatedAt = nextMonoIso(h.updatedAt);
+      }
+      await persistLocal(true);
+      renderHabitManageList();
+      render();
+    });
+  });
+}
+
+function openVitalsDialog(focusField = 'weight') {
+  const dlg = document.getElementById('vitals-dialog');
+  const log = getDayLogView(data, ui.selectedDate);
+  document.getElementById('vitals-dlg-title').textContent = `Edit Sleep & Weight · ${fmtShortDate(ui.selectedDate)}`;
+  document.getElementById('v-sleep-hrs').value = typeof log.sleepHours === 'number' ? log.sleepHours : '';
+  document.getElementById('v-bedtime').value = log.sleepBedtime || '';
+  const wt = typeof log.weightKg === 'number' && log.weightKg > 20 ? log.weightKg : getLatestKnownWeight(data);
+  document.getElementById('v-weight').value = wt.toFixed(1);
+  dlg.showModal();
+  const targetInp = document.getElementById(focusField === 'sleep' ? 'v-sleep-hrs' : 'v-weight');
+  if (targetInp) targetInp.focus();
+}
+
+function openReviewsDialog() {
+  renderReviewsAndMemoryModal();
+  document.getElementById('reviews-dialog').showModal();
+}
+
+function renderReviewsAndMemoryModal() {
+  const memHeading = document.getElementById('coach-memory-heading');
+  const memList = document.getElementById('coach-memory-list');
+  const revList = document.getElementById('saved-reviews-list');
+  const archWrap = document.getElementById('archived-quarters-wrap');
+  const archList = document.getElementById('archived-quarters-list');
+
+  const memories = Array.isArray(data.coachMemory) ? data.coachMemory : [];
+  memHeading.textContent = `Coach Memory (${memories.length} / 8)`;
+  memList.innerHTML = memories.length
+    ? memories.map((m, idx) => `
+        <div class="step-row">
+          <span style="min-width:0;">• ${esc(m)}</span>
+          <button type="button" class="icon-mini-btn" data-del-memory="${idx}" aria-label="Delete memory note">✕</button>
+        </div>
+      `).join('')
+    : `<p class="text-xs muted">No durable memory notes yet. Add one below or tap Compact in Coach.</p>`;
+
+  memList.querySelectorAll('[data-del-memory]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const idx = Number(btn.dataset.delMemory);
+      data.coachMemory = (data.coachMemory || []).filter((_, i) => i !== idx);
+      data.coachMemoryUpdatedAt = nextMonoIso(data.coachMemoryUpdatedAt);
+      await persistLocal(true);
+      renderReviewsAndMemoryModal();
+      render();
+    });
+  });
+
+  // Collect saved reviews across weekly / monthly / quarterly newest first
+  const entries = [];
+  for (const cad of ['weekly', 'monthly', 'quarterly']) {
+    const bucket = data.reviews?.[cad] || {};
+    for (const [periodKey, val] of Object.entries(bucket)) {
+      if (val && typeof val === 'object' && val.summary) {
+        entries.push({ cad, periodKey, ...val });
+      }
+    }
+  }
+  entries.sort((a, b) => (b.savedAt || b.periodKey || '').localeCompare(a.savedAt || a.periodKey || ''));
+
+  revList.innerHTML = entries.length
+    ? entries.map((r) => `
+        <div class="sync-status-card pane-stack" style="gap:4px;">
+          <div class="row-between text-xs">
+            <strong style="text-transform:capitalize;">${esc(r.cad)} · ${esc(r.periodKey)}</strong>
+            <span class="muted">${esc(fmtCompletedDate(r.savedAt))}</span>
+          </div>
+          <p class="text-xs">${esc(r.summary)}</p>
+          ${Array.isArray(r.wins) && r.wins.length ? `<div class="text-xs muted">Wins: ${esc(r.wins.join(' · '))}</div>` : ''}
+          ${r.nextFocus ? `<div class="text-xs" style="color:var(--accent-fg);font-weight:600;">Next: ${esc(r.nextFocus)}</div>` : ''}
+        </div>
+      `).join('')
+    : `<p class="text-xs muted">No saved reviews yet. Tap Weekly or Monthly in Coach and accept Save Review.</p>`;
+
+  const archives = Array.isArray(data.archivedQuarters) ? data.archivedQuarters : [];
+  archWrap.hidden = archives.length === 0;
+  archList.innerHTML = archives.map((aq) => `
+    <div class="sync-status-card pane-stack" style="gap:4px;">
+      <div class="row-between text-xs">
+        <strong>${esc(aq.quarter)}</strong>
+        <span class="muted">${esc(fmtCompletedDate(aq.archivedAt))}</span>
+      </div>
+      <div class="text-xs muted tabular">
+        End weight: ${esc(aq.summary?.endWeightKg ?? '—')} kg · Sleep: ${esc(aq.summary?.sleepPct ?? 0)}% · Completed steps: ${esc(aq.summary?.completedSteps?.length ?? 0)}
+      </div>
+    </div>
+  `).join('');
 }
 
 function openQuarterDialog() {
@@ -1285,17 +1549,20 @@ function openQuarterDialog() {
   document.getElementById('nq-start').value = dateKey();
   document.getElementById('nq-weight').value = Math.max(50, Math.round(getLatestKnownWeight(data) - 5));
 
+  const activeGoals = (data.goals || []).filter((g) => !g.deletedAt);
   const rows = document.getElementById('nq-goal-rows');
-  rows.innerHTML = (data.goals || []).map((g) => `
-    <div class="step-row">
-      <span style="font-weight:600;flex:1;min-width:0;">${esc(g.title)}</span>
-      <select class="select" style="width:auto;min-block-size:34px;padding:4px 8px;font-size:0.75rem;" data-rollover-goal="${esc(g.id)}">
-        <option value="carry" selected>Roll forward</option>
-        <option value="complete">Completed</option>
-        <option value="archive">Pause / Drop</option>
-      </select>
-    </div>
-  `).join('');
+  rows.innerHTML = activeGoals.map((g) => {
+    const isCore = CORE_GOAL_IDS.includes(g.id);
+    return `
+      <div class="step-row">
+        <span style="font-weight:600;flex:1;min-width:0;">${esc(g.title)}</span>
+        <select class="select" style="width:auto;min-block-size:34px;padding:4px 8px;font-size:0.75rem;" data-rollover-goal="${esc(g.id)}" ${isCore ? 'disabled' : ''}>
+          <option value="carry" selected>${isCore ? 'Core (always carries)' : 'Roll forward'}</option>
+          ${isCore ? '' : '<option value="complete">Completed</option><option value="archive">Pause / Drop</option>'}
+        </select>
+      </div>
+    `;
+  }).join('');
   dlg.showModal();
 }
 
@@ -1309,6 +1576,7 @@ function openSettingsDialog(initialTab = 'general') {
   document.getElementById('t-target-wt').value = data.profile?.targetWeightKg ?? 80;
   document.getElementById('t-bedtime').value = data.profile?.bedtimeCutoff || '22:45';
   document.getElementById('t-winddown').value = data.profile?.windDownTime || '22:15';
+  document.getElementById('t-sleep-hrs').value = data.profile?.sleepTargetHours ?? 7.5;
   document.getElementById('t-sleep-pct').value = data.profile?.sleepTargetPct ?? 80;
   document.getElementById('t-wk-target').value = data.profile?.workoutsPerWeekTarget ?? 5;
 
@@ -1317,6 +1585,7 @@ function openSettingsDialog(initialTab = 'general') {
   document.getElementById('ai-url').value = aiCfg.url || AI_PRESETS.gemini.url;
   document.getElementById('ai-model').value = aiCfg.model || AI_PRESETS.gemini.model;
   document.getElementById('ai-key').value = aiCfg.apiKey || '';
+  document.getElementById('ai-groq-fallback-key').value = aiCfg.fallbackGroqKey || '';
   document.getElementById('ai-model-select').hidden = true;
   document.getElementById('ai-models-hint').textContent = 'Default: gemini-helium. Click Load Models to fetch live models for your key.';
   highlightAiPreset(aiCfg.provider || 'gemini');
@@ -1440,7 +1709,7 @@ function wireStaticControls() {
     });
   }
 
-  // Goal Form
+  // Goal Form (with inline 2-tap delete confirmation & tombstone sync safety)
   document.getElementById('goal-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const id = document.getElementById('g-id').value.trim();
@@ -1451,14 +1720,27 @@ function wireStaticControls() {
     const status = document.getElementById('g-status').value;
     const targetNum = parseInt(document.getElementById('g-target-num').value, 10);
     const targetUnit = document.getElementById('g-target-unit').value.trim();
+    const now = nextMonoIso(data.updatedAt);
 
-    const existing = id ? (data.goals || []).find((g) => g.id === id) : null;
+    const existing = id ? (data.goals || []).find((g) => !g.deletedAt && g.id === id) : null;
     if (existing) {
       existing.title = title;
       existing.why = why;
       existing.category = category;
-      existing.status = status;
-      if (targetNum > 0) existing.metric = { ...(existing.metric || {}), type: 'counter', target: targetNum, unit: targetUnit || 'items' };
+      if (existing.status !== status) {
+        existing.status = status;
+        existing.manualStatus = true;
+      }
+      if (targetNum > 0) {
+        existing.metric = {
+          ...(existing.metric || {}),
+          type: 'counter',
+          current: existing.metric?.current || 0,
+          target: targetNum,
+          unit: targetUnit || 'items'
+        };
+      }
+      existing.updatedAt = nextMonoIso(existing.updatedAt, now);
     } else {
       data.goals.push({
         id: 'g_' + Date.now().toString(36),
@@ -1466,9 +1748,11 @@ function wireStaticControls() {
         why,
         category,
         status,
+        manualStatus: false,
         quarter: data.profile?.quarter || '2027-Q1',
-        metric: targetNum > 0 ? { type: 'counter', target: targetNum, unit: targetUnit || 'items' } : { type: 'milestones' },
-        steps: []
+        metric: targetNum > 0 ? { type: 'counter', current: 0, target: targetNum, unit: targetUnit || 'items' } : { type: 'milestones' },
+        steps: [],
+        updatedAt: now
       });
     }
     document.getElementById('goal-dialog').close();
@@ -1478,40 +1762,145 @@ function wireStaticControls() {
 
   document.getElementById('g-delete-btn').addEventListener('click', async () => {
     const id = document.getElementById('g-id').value.trim();
-    if (!id || !window.confirm('Delete this goal?')) return;
-    data.goals = (data.goals || []).filter((g) => g.id !== id);
+    if (!id || CORE_GOAL_IDS.includes(id)) return;
+    const btn = document.getElementById('g-delete-btn');
+    if (!goalDeleteArmed) {
+      goalDeleteArmed = true;
+      btn.textContent = 'Confirm Delete?';
+      clearTimeout(goalDeleteConfirmTimer);
+      goalDeleteConfirmTimer = setTimeout(resetGoalDeleteConfirm, 3500);
+      return;
+    }
+    resetGoalDeleteConfirm();
+    const g = (data.goals || []).find((x) => x.id === id);
+    if (g) {
+      const now = nextMonoIso(g.updatedAt);
+      g.deletedAt = now;
+      g.updatedAt = now;
+    }
     document.getElementById('goal-dialog').close();
     await persistLocal(true);
     render();
   });
 
-  // Step Form
+  // Step Form (Add + Edit + Delete)
   document.getElementById('step-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const gid = document.getElementById('st-goal-id').value;
+    const sid = document.getElementById('st-step-id').value.trim();
     const title = document.getElementById('st-title').value.trim();
     const when = document.getElementById('st-when').value.trim();
     if (!title) return;
-    applyProposedAction(data, { type: 'add_goal_step', goalId: gid, title, targetWhen: when });
+
+    if (sid) {
+      const g = (data.goals || []).find((x) => !x.deletedAt && x.id === gid);
+      const s = g?.steps?.find((x) => !x.deletedAt && x.id === sid);
+      if (s && g) {
+        const now = nextMonoIso(s.updatedAt || g.updatedAt);
+        s.title = title;
+        s.targetWhen = when;
+        s.updatedAt = now;
+        g.updatedAt = now;
+      }
+    } else {
+      applyProposedAction(data, { type: 'add_goal_step', goalId: gid, title, targetWhen: when });
+    }
     document.getElementById('step-dialog').close();
     await persistLocal(true);
     render();
   });
 
-  // Habit Form
+  document.getElementById('st-delete-btn').addEventListener('click', async () => {
+    const gid = document.getElementById('st-goal-id').value;
+    const sid = document.getElementById('st-step-id').value.trim();
+    const g = (data.goals || []).find((x) => !x.deletedAt && x.id === gid);
+    const s = g?.steps?.find((x) => !x.deletedAt && x.id === sid);
+    if (s && g) {
+      const now = nextMonoIso(s.updatedAt || g.updatedAt);
+      s.deletedAt = now;
+      s.updatedAt = now;
+      g.updatedAt = now;
+      document.getElementById('step-dialog').close();
+      await persistLocal(true);
+      render();
+    }
+  });
+
+  // Habit Form (Add + Edit with built-in ID lock)
+  document.getElementById('h-cancel-edit-btn').addEventListener('click', resetHabitEditForm);
+
   document.getElementById('habit-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const editId = document.getElementById('h-edit-id').value.trim();
     const label = document.getElementById('h-label').value.trim();
     if (!label) return;
-    applyProposedAction(data, {
-      type: 'add_habit',
-      habitLabel: label,
-      group: document.getElementById('h-group').value,
-      goalId: document.getElementById('h-goal').value
-    });
-    document.getElementById('h-label').value = '';
+    if (editId) {
+      const h = (data.habitDefs || []).find((x) => x.id === editId);
+      if (h) {
+        h.label = label;
+        if (h.id !== 'bedOnTime') h.group = document.getElementById('h-group').value;
+        h.goalId = document.getElementById('h-goal').value;
+        h.active = true;
+        h.updatedAt = nextMonoIso(h.updatedAt);
+      }
+      resetHabitEditForm();
+    } else {
+      applyProposedAction(data, {
+        type: 'add_habit',
+        habitLabel: label,
+        group: document.getElementById('h-group').value,
+        goalId: document.getElementById('h-goal').value
+      });
+      document.getElementById('h-label').value = '';
+    }
     await persistLocal(true);
     renderHabitManageList();
+    render();
+  });
+
+  // Native Vitals Form (Sleep Duration + Bedtime + Morning Weight)
+  document.getElementById('vitals-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const log = ensureDayLog(data, ui.selectedDate);
+    const now = nextMonoIso(log.manualUpdatedAt);
+    const shRaw = parseFloat(document.getElementById('v-sleep-hrs').value);
+    const bedRaw = document.getElementById('v-bedtime').value.trim();
+    const wtRaw = parseFloat(document.getElementById('v-weight').value);
+
+    if (Number.isFinite(shRaw) && shRaw >= 0.5 && shRaw <= 20) {
+      log.sleepHours = Math.round(shRaw * 10) / 10;
+      log.sleepHoursManual = now;
+    }
+    if (/^\d{2}:\d{2}$/.test(bedRaw)) {
+      log.sleepBedtime = bedRaw;
+      log.sleepHoursManual = now;
+      const derived = isBedtimeOnTime(bedRaw, data.profile?.bedtimeCutoff || '22:45');
+      if (derived !== null) {
+        log.bedOnTime = derived;
+        delete log.bedOnTimeManual;
+      }
+    }
+    if (Number.isFinite(wtRaw) && wtRaw >= 25 && wtRaw <= 300) {
+      log.weightKg = Math.round(wtRaw * 10) / 10;
+      log.weightUpdatedAt = now;
+    }
+    log.manualUpdatedAt = now;
+    log.updatedAt = now;
+    document.getElementById('vitals-dialog').close();
+    await persistLocal(true);
+    render();
+  });
+
+  // Coach Memory Manual Add Form (inside Reviews & Memory Drawer)
+  document.getElementById('memory-add-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const inp = document.getElementById('memory-add-input');
+    const note = inp.value.trim();
+    if (!note) return;
+    applyProposedAction(data, { type: 'update_memory', note });
+    inp.value = '';
+    await persistLocal(true);
+    renderReviewsAndMemoryModal();
     render();
   });
 
@@ -1560,6 +1949,7 @@ function wireStaticControls() {
         targetWeightKg: parseFloat(document.getElementById('t-target-wt').value) || data.profile.targetWeightKg,
         bedtimeCutoff: document.getElementById('t-bedtime').value || '22:45',
         windDownTime: document.getElementById('t-winddown').value || '22:15',
+        sleepTargetHours: parseFloat(document.getElementById('t-sleep-hrs').value) || 7.5,
         sleepTargetPct: parseInt(document.getElementById('t-sleep-pct').value, 10) || 80,
         workoutsPerWeekTarget: parseInt(document.getElementById('t-wk-target').value, 10) || 5
       }
@@ -1569,13 +1959,19 @@ function wireStaticControls() {
     document.getElementById('settings-toast').textContent = 'Targets saved.';
   });
 
-  // AI Coach Settings + Live Load Models
+  // AI Coach Settings + Hostname-Safe Key Clearing + Live Load Models + Optional Groq Fallback
   document.querySelectorAll('[data-ai-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const p = AI_PRESETS[btn.dataset.aiPreset];
       if (!p) return;
+      const prevHost = getEndpointHostname(document.getElementById('ai-url').value);
+      const nextHost = getEndpointHostname(p.url);
+      const saved = loadAIConfig();
       document.getElementById('ai-url').value = p.url;
       document.getElementById('ai-model').value = p.model;
+      if (prevHost && nextHost && prevHost !== nextHost) {
+        document.getElementById('ai-key').value = getEndpointHostname(saved.url) === nextHost ? (saved.apiKey || '') : '';
+      }
       document.getElementById('ai-model-select').hidden = true;
       highlightAiPreset(btn.dataset.aiPreset);
     });
@@ -1610,7 +2006,7 @@ function wireStaticControls() {
       hint.textContent = err.message === 'ENTER_API_KEY_FIRST'
         ? 'Paste your API key above first, then click Load Models.'
         : err.message === 'AI_AUTH_ERROR'
-          ? 'API key rejected (401/403). Double-check the key.'
+          ? 'API key rejected (400/401/403). Double-check the key matches the Endpoint URL.'
           : `Could not load models: ${err.message}`;
     }
   });
@@ -1626,9 +2022,10 @@ function wireStaticControls() {
       provider: activePresetBtn ? activePresetBtn.dataset.aiPreset : 'gemini',
       url: document.getElementById('ai-url').value.trim(),
       model: document.getElementById('ai-model').value.trim(),
-      apiKey: document.getElementById('ai-key').value.trim()
+      apiKey: document.getElementById('ai-key').value.trim(),
+      fallbackGroqKey: document.getElementById('ai-groq-fallback-key').value.trim()
     });
-    document.getElementById('settings-toast').textContent = 'AI Coach saved on this device.';
+    document.getElementById('settings-toast').textContent = 'AI Coach & fallback settings saved on this device.';
     render();
   });
 

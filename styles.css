@@ -19,12 +19,13 @@
   --accent-soft: #E6F4F1;
   --accent-fg: #0D5C56;
   --accent-on: #FFFFFF;
-  --ok: #15803D;
+  --ok: #14793A;
   --ok-soft: #E7F6EC;
-  --warn: #B45309;
+  --warn: #9A4406;
   --warn-soft: #FDF2DC;
   --err: #B91C1C;
   --err-soft: #FDE8E8;
+  --control-border: #8C98A9;
   --radius: 18px;
   --radius-sm: 12px;
   --target: 42px;
@@ -101,6 +102,7 @@
   --warn-soft: #2E220D;
   --err: #F87171;
   --err-soft: #311518;
+  --control-border: #64748B;
   color-scheme: dark;
 }
 
@@ -454,17 +456,72 @@ html.keyboard-open .app-main {
   color: var(--border);
 }
 
-.weight-inline-btn {
-  border: none;
-  background: transparent;
-  padding: 2px 4px;
-  border-radius: 6px;
+.weight-inline-btn,
+.vitals-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  padding: 3px 9px;
+  border-radius: 999px;
   font: inherit;
+  font-size: 0.75rem;
   font-weight: 700;
   color: var(--text);
   cursor: pointer;
+  white-space: nowrap;
 }
-.weight-inline-btn:hover { background: var(--subtle); }
+.vitals-pill.accent {
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  background: var(--accent-soft);
+}
+.weight-inline-btn:hover,
+.vitals-pill:hover {
+  border-color: var(--accent);
+}
+
+.counter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+.counter-step-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent-fg);
+  font-weight: 800;
+  font-size: 0.88rem;
+  padding: 1px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.1;
+}
+.counter-step-btn:hover {
+  background: var(--accent-soft);
+}
+
+.icon-mini-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 3px 6px;
+  border-radius: 7px;
+  font-size: 0.75rem;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.icon-mini-btn:hover {
+  background: var(--subtle);
+  color: var(--text);
+}
 
 /* 7-Day Date Strip on Today */
 .date-strip {
@@ -507,7 +564,7 @@ html.keyboard-open .app-main {
 
 .day-pill-dow {
   font-size: 0.68rem;
-  opacity: 0.75;
+  opacity: 0.94;
 }
 
 .day-pill-dot {
@@ -751,7 +808,7 @@ button, input, select, textarea {
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  border: 1.5px solid var(--muted);
+  border: 1.5px solid var(--control-border, var(--muted));
   display: inline-flex;
   align-items: center;
   justify-content: center;
