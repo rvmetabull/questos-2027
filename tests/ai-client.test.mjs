@@ -84,9 +84,11 @@ test('P1-5 & Roadmap #4: sendCoachTurn omits temperature on gemini-helium, passe
     });
 
     assert.equal(calls.length, 2);
-    // Primary Gemini Helium call omits temperature & enforces json_object
-    assert.equal('temperature' in calls[0].body, false);
-    assert.deepEqual(calls[0].body.response_format, { type: 'json_object' });
+    // Primary Gemini Helium call uses temperature: 0.3 and omits response_format so OpenAI-compat doesn't stall
+    assert.equal(calls[0].body.temperature, 0.3);
+    assert.equal('response_format' in calls[0].body, false);
+    // Fallback Groq call sends response_format: json_object
+    assert.deepEqual(calls[1].body.response_format, { type: 'json_object' });
     // History excludes err_99 and annotates accepted action
     assert.equal(calls[0].body.messages.some((m) => m.content.includes('transient')), false);
     assert.equal(calls[0].body.messages.some((m) => m.content.includes('[Actions accepted: Walk 30m]')), true);

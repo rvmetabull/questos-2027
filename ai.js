@@ -11,7 +11,7 @@ import {
 } from './store.js';
 
 const AI_CFG_KEY = 'questos_ai_config_v1';
-const DEFAULT_TIMEOUT_MS = 25000;
+const DEFAULT_TIMEOUT_MS = 45000;
 const MODELS_TIMEOUT_MS = 15000;
 
 export const AI_PRESETS = {
@@ -301,12 +301,13 @@ async function executeSingleChatCall(messages, targetCfg, { signal, strictObject
 
   const body = {
     model,
-    response_format: { type: 'json_object' },
+    temperature: 0.3,
     messages
   };
-  // Omit temperature on thinking / helium models so reasoning defaults stay fast & valid
-  if (!/helium|thinking|reasoner|^o1|^o3/i.test(model)) {
-    body.temperature = 0.3;
+  // Gemini's OpenAI-compat endpoint can stall on response_format:json_object with thinking models (e.g. gemini-helium);
+  // SYSTEM_PROMPT already enforces JSON and parseModelJSON cleanly extracts fenced/raw objects.
+  if (host !== 'generativelanguage.googleapis.com') {
+    body.response_format = { type: 'json_object' };
   }
 
   let res;

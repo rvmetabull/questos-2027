@@ -140,21 +140,50 @@ function mergeHabitsById(habA = [], habB = []) {
   return order.map((id) => map.get(id));
 }
 
+// Extract chronological epoch ms from ISO createdAt OR legacy numeric id (e.g. u_1798829123456 / m_1798829123456)
+export function coachMsgTimestamp(m) {
+  if (!m) return 0;
+  if (m.createdAt) {
+    const parsed = Date.parse(m.createdAt);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const match = String(m.id || '').match(/(\d{10,})/);
+  if (match) return Number(match[1]);
+  return 0;
+}
+
 function mergeCoachThreads(threadA = [], threadB = []) {
   const map = new Map();
   for (const m of [...threadA, ...threadB]) {
-    if (!m || !m.id || m.id.startsWith('err_')) continue;
+    if (!m || !m.id || String(m.id).startsWith('err_')) continue;
     const prev = map.get(m.id);
     if (!prev) {
-      map.set(m.id, structuredClone(m));
+      const cloned = structuredClone(m);
+      if (!cloned.createdAt) {
+        const ts = coachMsgTimestamp(cloned);
+        if (ts > 0) cloned.createdAt = new Date(ts).toISOString();
+      }
+      map.set(m.id, cloned);
     } else {
       // Prefer resolved ('accepted'/'rejected') over 'pending', or newer updatedAt
       const preferM = (m.status !== 'pending' && prev.status === 'pending') || ((m.updatedAt || '') >= (prev.updatedAt || ''));
-      if (preferM) map.set(m.id, structuredClone(m));
+      if (preferM) {
+        const cloned = structuredClone(m);
+        if (!cloned.createdAt) {
+          const ts = coachMsgTimestamp(cloned);
+          if (ts > 0) cloned.createdAt = new Date(ts).toISOString();
+        }
+        map.set(m.id, cloned);
+      }
     }
   }
   return Array.from(map.values())
-    .sort((a, b) => (a.createdAt || a.id || '').localeCompare(b.createdAt || b.id || ''))
+    .sort((a, b) => {
+      const diff = coachMsgTimestamp(a) - coachMsgTimestamp(b);
+      if (diff !== 0) return diff;
+      if (a.role !== b.role) return a.role === 'user' ? -1 : 1;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    })
     .slice(-16);
 }
 

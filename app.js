@@ -28,6 +28,7 @@ import {
 } from './store.js';
 import {
   buildDailyLogsCSV,
+  coachMsgTimestamp,
   createSyncCoordinator,
   decodeSetupCode,
   encodeSetupCode,
@@ -166,23 +167,42 @@ function syncDataCoachThreadFromLocal() {
 
 function hydrateCoachLocalFromData() {
   const remoteThread = Array.isArray(data.coachThread) ? data.coachThread : [];
+  const remoteIds = new Set(remoteThread.filter((m) => m && m.id).map((m) => m.id));
   const localErrs = (coachLocal.messages || []).filter((m) => m && String(m.id || '').startsWith('err_')).slice(-2);
   const byId = new Map();
+  let addedLocalOnly = false;
+
+  const ensureCreatedAt = (msg) => {
+    const cloned = structuredClone(msg);
+    if (!cloned.createdAt) {
+      const ts = coachMsgTimestamp(cloned);
+      if (ts > 0) cloned.createdAt = new Date(ts).toISOString();
+    }
+    return cloned;
+  };
+
   for (const m of remoteThread) {
-    if (m && m.id) byId.set(m.id, structuredClone(m));
+    if (m && m.id) byId.set(m.id, ensureCreatedAt(m));
   }
   for (const m of (coachLocal.messages || [])) {
     if (!m || !m.id || String(m.id).startsWith('err_')) continue;
+    if (!remoteIds.has(m.id)) addedLocalOnly = true;
     const prev = byId.get(m.id);
-    if (!prev || ((m.updatedAt || '') > (prev.updatedAt || ''))) {
-      byId.set(m.id, structuredClone(m));
+    if (!prev || ((m.updatedAt || '') > (prev.updatedAt || '')) || (m.status !== 'pending' && prev.status === 'pending')) {
+      byId.set(m.id, ensureCreatedAt(m));
     }
   }
   const merged = Array.from(byId.values())
-    .sort((a, b) => (a.createdAt || a.id || '').localeCompare(b.createdAt || b.id || ''))
+    .sort((a, b) => {
+      const diff = coachMsgTimestamp(a) - coachMsgTimestamp(b);
+      if (diff !== 0) return diff;
+      if (a.role !== b.role) return a.role === 'user' ? -1 : 1;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    })
     .slice(-16);
   coachLocal.messages = [...merged, ...localErrs];
   data.coachThread = merged;
+  return addedLocalOnly;
 }
 
 async function persistLocal(markDirty = true) {
@@ -315,7 +335,8 @@ const syncCoordinator = createSyncCoordinator(async (runOpts, { hasMutatedSinceS
       if (remote.data) {
         knownRemoteData = remote.data;
         data = migrateData(mergeData(data, remote.data));
-        hydrateCoachLocalFromData();
+        const migratedLocalMsgs = hydrateCoachLocalFromData();
+        if (migratedLocalMsgs) shouldPush = true;
         syncMeta.sha = remote.sha;
         remoteMerged = true;
         await Promise.all([idbSet('appData', data), idbSet('syncMeta', syncMeta), idbSet('coachLocal', coachLocal)]);
@@ -1188,7 +1209,7 @@ async function submitCoachMessage(userText) {
             : err.message === 'AI_RATE_LIMIT'
               ? 'Free-tier rate limit hit (429). Wait ~30s or paste an optional Groq Fallback Key in Settings → AI Coach.'
               : err.message === 'AI_TIMEOUT'
-                ? 'Coach request timed out (25s). Retry or add a Groq Fallback Key in Settings → AI Coach.'
+                ? 'Coach request timed out (45s). Retry or add a Groq Fallback Key in Settings → AI Coach.'
                 : `Coach error: ${err.message}`;
       coachLocal.messages.push({
         id: 'err_' + Date.now(),
@@ -2264,7 +2285,8 @@ async function boot() {
   data = migrateData(storedData || createDefaultData());
   if (storedMeta) syncMeta = { ...syncMeta, ...storedMeta };
   if (storedCoach && Array.isArray(storedCoach.messages)) coachLocal = storedCoach;
-  hydrateCoachLocalFromData();
+  const migratedLocalThread = hydrateCoachLocalFromData();
+  if (migratedLocalThread) syncMeta.dirty = true;
 
   const prefs = loadThemePrefs();
   applyTheme(prefs.palette || 'teal', prefs.mode || 'auto');

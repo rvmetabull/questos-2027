@@ -161,3 +161,36 @@ test('P0-7a & Blind #4: Q1 -> Q2 rollover resets episode counter & strips done s
   assert.equal(computeMetrics(d, new Date(2027, 3, 1)).ytCompleted, 0);
   assert.equal(isHabitDone(d.dailyLogs['2027-03-31'], 'bedOnTime'), true);
 });
+
+test('Coach thread merge sorts legacy epoch IDs (no createdAt) and new ISO createdAt messages in strict chronological order', () => {
+  const mac1 = migrateData(createDefaultData());
+  mac1.updatedAt = '2027-01-02T05:00:00.000Z';
+  mac1.coachThread = [
+    // Legacy pre-V4 messages: NO createdAt, epoch embedded in id (u_ vs m_)
+    { id: 'u_1798830000000', role: 'user', text: '1. First question' },
+    { id: 'm_1798830005000', role: 'coach', text: '2. First reply', status: 'pending' },
+    { id: 'u_1798830100000', role: 'user', text: '3. Second question' },
+    { id: 'm_1798830105000', role: 'coach', text: '4. Second reply', status: 'pending' }
+  ];
+
+  const mac2 = migrateData(createDefaultData());
+  mac2.updatedAt = '2027-01-02T05:35:00.000Z';
+  mac2.coachThread = [
+    // New V4 message with ISO createdAt — previously sorted FIRST because '2' < 'm' < 'u'!
+    { id: 'u_1798867800000', role: 'user', text: '5. Latest from Mac 2', createdAt: new Date(1798867800000).toISOString() }
+  ];
+
+  const merged = mergeData(mac1, mac2);
+  assert.deepEqual(
+    merged.coachThread.map((m) => m.text),
+    [
+      '1. First question',
+      '2. First reply',
+      '3. Second question',
+      '4. Second reply',
+      '5. Latest from Mac 2'
+    ]
+  );
+  // Every legacy message got createdAt backfilled cleanly
+  assert.ok(merged.coachThread.every((m) => Boolean(m.createdAt)));
+});
