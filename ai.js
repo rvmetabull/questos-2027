@@ -14,7 +14,33 @@ const AI_CFG_KEY = 'questos_ai_config_v1';
 const FAST_PRIMARY_TIMEOUT_MS = 10000; // Fail over quickly when a fallback model/provider exists
 const DEFAULT_TIMEOUT_MS = 25000;
 const MODELS_TIMEOUT_MS = 12000;
+const CIRCUIT_BREAKER_TTL_MS = 15 * 60 * 1000; // Skip 503/timed-out primary models for 15m so every turn stays ~1-2s
 const REVIEW_INTENT_RE = /\b(review|weekly|monthly|quarter|q[1-4]|rollover|trend|progress|track|compass|audit|summary|history|how am i doing)\b/i;
+
+const degradedModels = new Map();
+
+export function resetCircuitBreaker() {
+  degradedModels.clear();
+}
+
+function modelCircuitKey(url, model) {
+  return `${getEndpointHostname(url)}::${String(model || '').trim().toLowerCase()}`;
+}
+
+function isModelDegraded(url, model, now = Date.now()) {
+  const key = modelCircuitKey(url, model);
+  const until = degradedModels.get(key);
+  if (!until) return false;
+  if (now >= until) {
+    degradedModels.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markModelDegraded(url, model, now = Date.now()) {
+  degradedModels.set(modelCircuitKey(url, model), now + CIRCUIT_BREAKER_TTL_MS);
+}
 
 export const AI_PRESETS = {
   gemini: {
@@ -113,7 +139,7 @@ export async function fetchAvailableModels(cfg = loadAIConfig()) {
       })
       .filter((m) => m.id && !/embedding|imagen|veo|aqa|tts|audio/i.test(m.id));
     list.sort((a, b) => {
-      const rank = (id) => (/helium/i.test(id) ? 0 : /flash/i.test(id) ? 1 : /pro/i.test(id) ? 2 : 3);
+      const rank = (id) => (/flash-lite/i.test(id) ? 0 : /flash/i.test(id) ? 1 : /helium/i.test(id) ? 2 : /pro/i.test(id) ? 3 : 4);
       return rank(a.id) - rank(b.id) || b.id.localeCompare(a.id);
     });
     return list;
@@ -382,6 +408,7 @@ function isRetryableForFallback(err) {
 
 export async function callChatCompletion(messages, cfg = loadAIConfig(), opts = {}) {
   if (!isAIConfigured(cfg)) throw new Error('AI_NOT_CONFIGURED');
+  const overallStart = Date.now();
   const primaryHost = getEndpointHostname(cfg.url);
   const fallbackKey = (cfg.fallbackGroqKey || '').trim();
   const hasGeminiLiteFallback = primaryHost === 'generativelanguage.googleapis.com' && cfg.model.trim() !== 'gemini-3.5-flash-lite';
@@ -390,40 +417,59 @@ export async function callChatCompletion(messages, cfg = loadAIConfig(), opts = 
     ? Math.min(opts.timeoutMs || FAST_PRIMARY_TIMEOUT_MS, FAST_PRIMARY_TIMEOUT_MS)
     : (opts.timeoutMs || DEFAULT_TIMEOUT_MS);
 
-  try {
-    return await executeSingleChatCall(messages, cfg, { ...opts, timeoutMs: primaryTimeout });
-  } catch (err) {
-    const canRetry = isRetryableForFallback(err) && !opts.signal?.aborted;
+  const skipDegradedPrimary = (hasGeminiLiteFallback || hasGroqFallback) && isModelDegraded(cfg.url, cfg.model);
+  let lastErr = null;
 
-    // 1. If a Gemini model stalls (>10s) or returns 503/429, auto-fallback immediately to fast gemini-3.5-flash-lite
-    if (canRetry && hasGeminiLiteFallback) {
-      try {
-        const fastRes = await executeSingleChatCall(
-          messages,
-          { url: cfg.url, model: 'gemini-3.5-flash-lite', apiKey: cfg.apiKey },
-          { ...opts, timeoutMs: hasGroqFallback ? FAST_PRIMARY_TIMEOUT_MS : DEFAULT_TIMEOUT_MS }
-        );
-        return { ...fastRes, _providerBadge: 'flash-lite fallback' };
-      } catch (_fastErr) {
-        // Fall through to Groq backup if configured
-      }
+  if (!skipDegradedPrimary) {
+    try {
+      const res = await executeSingleChatCall(messages, cfg, { ...opts, timeoutMs: primaryTimeout });
+      return { ...res, _latencyMs: Date.now() - overallStart };
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableForFallback(err) || opts.signal?.aborted) throw err;
+      // Trip 15-minute circuit breaker so subsequent messages skip the overloaded/503 model immediately!
+      markModelDegraded(cfg.url, cfg.model);
     }
-
-    // 2. Optional Groq fallback key (llama-3.3-70b-versatile, typically <1s!)
-    if (hasGroqFallback && canRetry) {
-      const fallbackRes = await executeSingleChatCall(
-        messages,
-        {
-          url: AI_PRESETS.groq.url,
-          model: AI_PRESETS.groq.model,
-          apiKey: fallbackKey
-        },
-        { ...opts, timeoutMs: DEFAULT_TIMEOUT_MS }
-      );
-      return { ...fallbackRes, _providerBadge: 'Groq fallback' };
-    }
-    throw err;
   }
+
+  // 1. Fast Gemini flash-lite fallback (instant when circuit breaker is open, or immediate retry on 503/429/timeout)
+  if (hasGeminiLiteFallback && !opts.signal?.aborted) {
+    try {
+      const fastRes = await executeSingleChatCall(
+        messages,
+        { url: cfg.url, model: 'gemini-3.5-flash-lite', apiKey: cfg.apiKey },
+        { ...opts, timeoutMs: hasGroqFallback ? FAST_PRIMARY_TIMEOUT_MS : DEFAULT_TIMEOUT_MS }
+      );
+      return {
+        ...fastRes,
+        _latencyMs: Date.now() - overallStart,
+        _providerBadge: skipDegradedPrimary ? 'flash-lite (auto-fast)' : 'flash-lite fallback'
+      };
+    } catch (fastErr) {
+      lastErr = fastErr;
+      if (!isRetryableForFallback(fastErr) || opts.signal?.aborted) throw fastErr;
+    }
+  }
+
+  // 2. Optional Groq fallback key (llama-3.3-70b-versatile, typically <1s!)
+  if (hasGroqFallback && !opts.signal?.aborted) {
+    const fallbackRes = await executeSingleChatCall(
+      messages,
+      {
+        url: AI_PRESETS.groq.url,
+        model: AI_PRESETS.groq.model,
+        apiKey: fallbackKey
+      },
+      { ...opts, timeoutMs: DEFAULT_TIMEOUT_MS }
+    );
+    return {
+      ...fallbackRes,
+      _latencyMs: Date.now() - overallStart,
+      _providerBadge: 'Groq fallback'
+    };
+  }
+
+  throw lastErr || new Error('AI_UPSTREAM_503');
 }
 
 export async function runAISpeedTest(cfg = loadAIConfig()) {

@@ -5,6 +5,7 @@ import {
   compactCoachChat,
   fetchAvailableModels,
   parseModelJSON,
+  resetCircuitBreaker,
   runAISpeedTest,
   sendCoachTurn
 } from '../ai.js';
@@ -28,7 +29,8 @@ test('P1-5: fetchAvailableModels routes strictly by URL hostname (no cross-host 
       return new Response(JSON.stringify({
         models: [
           { name: 'models/gemini-3.5-flash', displayName: 'Gemini 3.5 Flash', supportedGenerationMethods: ['generateContent'] },
-          { name: 'models/gemini-helium', displayName: 'Gemini Helium', supportedGenerationMethods: ['generateContent'] }
+          { name: 'models/gemini-helium', displayName: 'Gemini Helium', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-3.5-flash-lite', displayName: 'Gemini 3.5 Flash Lite', supportedGenerationMethods: ['generateContent'] }
         ]
       }), { status: 200 });
     }
@@ -53,11 +55,13 @@ test('P1-5: fetchAvailableModels routes strictly by URL hostname (no cross-host 
     assert.equal(calls[1].url, 'https://generativelanguage.googleapis.com/v1beta/models');
     assert.equal(calls[1].url.includes('key='), false);
     assert.equal(calls[1].headers['x-goog-api-key'], 'AQ.geminiSecretKey');
-    assert.equal(gemModels[0].id, 'gemini-helium');
+    // Fast flash-lite is ranked #1
+    assert.equal(gemModels[0].id, 'gemini-3.5-flash-lite');
   });
 });
 
-test('P1-5 & Roadmap #4: sendCoachTurn omits temperature on gemini-helium, passes json_object, filters err_ turns, and auto-falls back to Groq on 429', async () => {
+test('P1-5 & Roadmap #4: sendCoachTurn clamps reasoning_effort, filters err_ turns, auto-falls back to flash-lite then Groq, and trips circuit breaker', async () => {
+  resetCircuitBreaker();
   const calls = [];
   const d = migrateData(createDefaultData());
 
@@ -145,6 +149,47 @@ test('Perf & Resilience: reasoning_effort 400 auto-retries cleanly, quick Q&A us
     assert.equal(speedRes.length, 2);
     assert.equal(speedRes[0].ok, true);
     assert.equal(speedRes[1].label, 'gemini-3.5-flash-lite');
+  });
+});
+
+test('Circuit breaker skips overloaded 503 primary model on subsequent turns for instant ~1-2s replies until reset', async () => {
+  resetCircuitBreaker();
+  const d = migrateData(createDefaultData());
+  const modelsHit = [];
+
+  await withMockFetch(async (_url, init = {}) => {
+    const body = JSON.parse(init.body);
+    modelsHit.push(body.model);
+    if (body.model === 'gemini-helium') {
+      return new Response('Overloaded', { status: 503 });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({ reply: 'Cut caffeine by 2 PM.', proposedActions: [] }) } }]
+    }), { status: 200 });
+  }, async () => {
+    const cfg = {
+      provider: 'gemini',
+      url: AI_PRESETS.gemini.url,
+      model: 'gemini-helium',
+      apiKey: 'AQ.fast'
+    };
+
+    // Turn 1: hits helium (503) -> falls back to flash-lite (2 calls)
+    const r1 = await sendCoachTurn(d, [], 'Caffeine cutoff?', cfg);
+    assert.deepEqual(modelsHit, ['gemini-helium', 'gemini-3.5-flash-lite']);
+    assert.equal(r1.providerBadge, 'flash-lite fallback');
+
+    // Turn 2: circuit breaker is OPEN -> skips dead helium completely (only 1 call directly to flash-lite!)
+    modelsHit.length = 0;
+    const r2 = await sendCoachTurn(d, [], 'Dinner cutoff?', cfg);
+    assert.deepEqual(modelsHit, ['gemini-3.5-flash-lite']);
+    assert.equal(r2.providerBadge, 'flash-lite (auto-fast)');
+
+    // Resetting circuit breaker (e.g., user saves new model in Settings) re-enables primary attempt
+    resetCircuitBreaker();
+    modelsHit.length = 0;
+    await sendCoachTurn(d, [], 'Retry primary?', cfg);
+    assert.deepEqual(modelsHit, ['gemini-helium', 'gemini-3.5-flash-lite']);
   });
 });
 

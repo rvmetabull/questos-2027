@@ -48,6 +48,7 @@ import {
   getEndpointHostname,
   isAIConfigured,
   loadAIConfig,
+  resetCircuitBreaker,
   runAISpeedTest,
   saveAIConfig,
   sendCoachTurn
@@ -169,7 +170,6 @@ function syncDataCoachThreadFromLocal() {
 function hydrateCoachLocalFromData() {
   const remoteThread = Array.isArray(data.coachThread) ? data.coachThread : [];
   const remoteIds = new Set(remoteThread.filter((m) => m && m.id).map((m) => m.id));
-  const localErrs = (coachLocal.messages || []).filter((m) => m && String(m.id || '').startsWith('err_')).slice(-2);
   const byId = new Map();
   let addedLocalOnly = false;
 
@@ -183,7 +183,7 @@ function hydrateCoachLocalFromData() {
   };
 
   for (const m of remoteThread) {
-    if (m && m.id) byId.set(m.id, ensureCreatedAt(m));
+    if (m && m.id && !String(m.id).startsWith('err_')) byId.set(m.id, ensureCreatedAt(m));
   }
   for (const m of (coachLocal.messages || [])) {
     if (!m || !m.id || String(m.id).startsWith('err_')) continue;
@@ -201,7 +201,8 @@ function hydrateCoachLocalFromData() {
       return String(a.id || '').localeCompare(String(b.id || ''));
     })
     .slice(-16);
-  coachLocal.messages = [...merged, ...localErrs];
+  // Drop stale err_ bubbles so transient network/503 errors never wedge into the chat history
+  coachLocal.messages = merged;
   data.coachThread = merged;
   return addedLocalOnly;
 }
@@ -221,12 +222,15 @@ async function persistLocal(markDirty = true) {
 }
 
 async function persistCoachLocal(syncAcrossDevices = true) {
-  coachLocal.messages = (coachLocal.messages || []).slice(-24);
+  // Never persist transient err_ bubbles into IndexedDB — keep them live-session-only
+  const cleanMsgs = (coachLocal.messages || [])
+    .filter((m) => m && m.id && !String(m.id).startsWith('err_'))
+    .slice(-24);
   if (syncAcrossDevices) {
-    syncDataCoachThreadFromLocal();
-    await Promise.all([idbSet('coachLocal', coachLocal), persistLocal(true)]);
+    data.coachThread = cleanMsgs.slice(-16);
+    await Promise.all([idbSet('coachLocal', { messages: cleanMsgs }), persistLocal(true)]);
   } else {
-    await idbSet('coachLocal', coachLocal);
+    await idbSet('coachLocal', { messages: cleanMsgs });
   }
 }
 
@@ -1186,6 +1190,8 @@ async function submitCoachMessage(userText) {
     return;
   }
   const nowIso = new Date().toISOString();
+  // Clear any prior transient error bubbles when sending a new message
+  coachLocal.messages = (coachLocal.messages || []).filter((m) => m && !String(m.id || '').startsWith('err_'));
   coachLocal.messages.push({ id: 'u_' + Date.now(), role: 'user', text: userText, createdAt: nowIso, updatedAt: nowIso });
   // Persist user message BEFORE network await so force-quit/offline never loses it
   await persistCoachLocal(true);
@@ -1689,22 +1695,25 @@ function wireStaticControls() {
     });
   });
 
-  // Hide floating pill nav while virtual keyboard is open on touch devices
+  // Hide floating pill nav ONLY while a real soft keyboard shrinks visualViewport (never gets stuck on Android Back-dismiss!)
   const coarseMQ = window.matchMedia && window.matchMedia('(pointer: coarse)');
-  document.addEventListener('focusin', (e) => {
-    if (!coarseMQ?.matches) return;
-    const tag = e.target?.tagName;
-    if ((tag === 'INPUT' || tag === 'TEXTAREA') && !e.target.closest('dialog')) {
-      document.documentElement.classList.add('keyboard-open');
-    }
-  });
-  document.addEventListener('focusout', () => {
-    setTimeout(() => {
+  if (window.visualViewport) {
+    let baseViewportH = Math.max(window.innerHeight, window.visualViewport.height);
+    const syncKeyboardState = () => {
+      if (!coarseMQ?.matches) {
+        document.documentElement.classList.remove('keyboard-open');
+        return;
+      }
+      const vvH = window.visualViewport.height;
+      if (vvH > baseViewportH) baseViewportH = vvH;
       const a = document.activeElement;
-      const inField = a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && !a.closest('dialog');
-      if (!inField) document.documentElement.classList.remove('keyboard-open');
-    }, 80);
-  });
+      const inField = Boolean(a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA') && !a.closest('dialog'));
+      const shrunk = (baseViewportH - vvH) > 150;
+      document.documentElement.classList.toggle('keyboard-open', inField && shrunk);
+    };
+    window.visualViewport.addEventListener('resize', syncKeyboardState);
+    document.addEventListener('focusout', () => setTimeout(syncKeyboardState, 80));
+  }
 
   document.getElementById('open-settings-btn').addEventListener('click', () => openSettingsDialog('general'));
 
@@ -2040,8 +2049,18 @@ function wireStaticControls() {
   });
 
   document.getElementById('ai-model-select').addEventListener('change', (e) => {
-    document.getElementById('ai-model').value = e.target.value;
-    document.getElementById('ai-models-hint').textContent = `Selected ${e.target.value} — tap Save AI Settings below to apply.`;
+    const chosen = e.target.value;
+    document.getElementById('ai-model').value = chosen;
+    const activePresetBtn = document.querySelector('[data-ai-preset].btn-soft');
+    saveAIConfig({
+      provider: activePresetBtn ? activePresetBtn.dataset.aiPreset : 'gemini',
+      url: document.getElementById('ai-url').value.trim(),
+      model: chosen,
+      apiKey: document.getElementById('ai-key').value.trim(),
+      fallbackGroqKey: document.getElementById('ai-groq-fallback-key').value.trim()
+    });
+    resetCircuitBreaker();
+    document.getElementById('ai-models-hint').textContent = `Switched & saved model: ${chosen}.`;
   });
 
   document.getElementById('ai-speed-test-btn').addEventListener('click', async () => {
@@ -2077,6 +2096,7 @@ function wireStaticControls() {
       apiKey: document.getElementById('ai-key').value.trim(),
       fallbackGroqKey: document.getElementById('ai-groq-fallback-key').value.trim()
     });
+    resetCircuitBreaker();
     document.getElementById('settings-toast').textContent = 'AI Coach & fallback settings saved on this device.';
     render();
   });

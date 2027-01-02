@@ -3,7 +3,7 @@
 // 2. Updates stage atomically in a new versioned CACHE_NAME and activate only on user-confirmed SKIP_WAITING.
 // 3. Cross-origin API calls (GitHub, Gemini, Groq, OpenRouter) bypass SW completely.
 
-const CACHE_NAME = 'questos-shell-2027-v13';
+const CACHE_NAME = 'questos-shell-2027-v14';
 
 const PRECACHE_URLS = [
   './',
