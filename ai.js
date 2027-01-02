@@ -571,12 +571,14 @@ Return ONLY a valid JSON object: {"bullets":["..."],"summary":"1-sentence confir
 }
 
 export function buildClipboardPrompt(data, reviewType = 'weekly') {
-  const ctx = buildRollingContext(data);
-  return `Act as a strict, blunt, tough-love Personal Life & Health Coach (zero fluff, zero office/work tasks). Run a concise ${reviewType} review of my Superfocus data below:
-1. Call out any misses in weight pace, workouts, sleep duration (>=${data?.profile?.sleepTargetHours || 7.5}h), or <=${data?.profile?.bedtimeCutoff || '22:45'} bedtime and give the exact system fix.
-2. Audit my personal goals & completed steps honestly.
-3. Give the single highest-leverage personal focus for the next 7 days.
+  const ctx = buildRollingContext(data, new Date(), { detailed: true });
+  return `Act as my Superfocus Personal Accountability Coach — David Goggins-style relentless tough love (zero fluff, zero coddling, zero profanity, zero office/Asana work tasks).
+Run a deep **${reviewType} review** of my live Superfocus data below:
+1. **Brutal Scoreboard Audit:** Call out every gap in weight pace, workouts/week, sleep duration (target ≥${data?.profile?.sleepTargetHours || 7.5}h), and bedtime (≤${data?.profile?.bedtimeCutoff || '22:45'}).
+2. **Goal & Habit Execution:** Audit open vs. completed steps across my personal goals (Health, Sleep, YouTube, Family/Guitar).
+3. **One Non-Negotiable System Fix:** Name the single highest-leverage habit/system change for the next period.
+4. **Memory & Review Block:** End with 1–2 crisp Coach Memory bullets (≤15 words each) I can paste back into Superfocus → Reviews & Memory.
 
-DATA:
+LIVE_SUPERFOCUS_DATA:
 ${JSON.stringify(ctx, null, 2)}`;
 }

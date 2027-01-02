@@ -1928,6 +1928,29 @@ function wireStaticControls() {
     render();
   });
 
+  // Copy Context for AGY buttons (inside Reviews & Memory drawer — Weekly / Monthly / Quarterly)
+  document.querySelectorAll('[data-copy-agy]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const cad = btn.dataset.copyAgy || 'weekly';
+      const promptText = buildClipboardPrompt(data, cad);
+      const statusEl = document.getElementById('copy-agy-status');
+      try {
+        await navigator.clipboard.writeText(promptText);
+        if (statusEl) statusEl.textContent = `✓ Copied ${cad} review context — paste into AGY!`;
+      } catch {
+        // Fallback for non-HTTPS/blocked clipboard API
+        const ta = document.createElement('textarea');
+        ta.value = promptText;
+        ta.className = 'sr-only';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch {}
+        ta.remove();
+        if (statusEl) statusEl.textContent = `✓ Ready (${cad} context, ${Math.round(promptText.length / 1024 * 10) / 10} KB) — paste into AGY!`;
+      }
+    });
+  });
+
   // Coach Memory Manual Add Form (inside Reviews & Memory Drawer)
   document.getElementById('memory-add-form').addEventListener('submit', async (e) => {
     e.preventDefault();

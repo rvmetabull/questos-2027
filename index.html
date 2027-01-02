@@ -419,6 +419,16 @@
         </form>
       </div>
       <div class="divider-top pane-stack">
+        <div class="section-eyebrow">Copy Context for AGY (Deep Reviews)</div>
+        <p class="text-xs muted">Copies a ready-to-paste Goggins review prompt with your live stats, W1–W13 rollup, goals, and memory — zero API limits or 503 retries.</p>
+        <div class="grid-3">
+          <button type="button" class="btn btn-sm btn-soft" data-copy-agy="weekly">Weekly</button>
+          <button type="button" class="btn btn-sm btn-soft" data-copy-agy="monthly">Monthly</button>
+          <button type="button" class="btn btn-sm btn-soft" data-copy-agy="quarterly">Quarterly</button>
+        </div>
+        <p id="copy-agy-status" class="toast" role="status" aria-live="polite" style="min-height:0;"></p>
+      </div>
+      <div class="divider-top pane-stack">
         <div class="section-eyebrow">Saved Reviews</div>
         <div id="saved-reviews-list" class="pane-stack" style="gap:8px;"></div>
       </div>

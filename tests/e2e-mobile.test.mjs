@@ -275,7 +275,24 @@ test('Real Headless Chrome E2E: Mobile viewports (412x915, 375x667, 360x800), bo
     assert.equal(navAfterFocus.keyboardOpen, false);
     assert.ok(navAfterFocus.height >= 44 && navAfterFocus.bottom <= navAfterFocus.innerHeight + 0.5);
 
-    // 4. Settings -> AI Coach: verify Speed Test button exists and model select auto-saves immediately
+    // 4. Reviews & Memory drawer: verify "Copy Context for AGY" buttons exist & trigger clean status message
+    const agyCopyCheck = await cdp.evaluate(`(async () => {
+      document.getElementById('open-reviews-from-coach').click();
+      await new Promise((r) => setTimeout(r, 80));
+      const dlg = document.getElementById('reviews-dialog');
+      const btns = Array.from(dlg.querySelectorAll('[data-copy-agy]'));
+      if (btns.length !== 3) return { ok: false, count: btns.length };
+      btns[0].click();
+      await new Promise((r) => setTimeout(r, 80));
+      const status = document.getElementById('copy-agy-status').textContent.trim();
+      dlg.close();
+      return { ok: true, count: btns.length, status };
+    })()`);
+    assert.equal(agyCopyCheck.ok, true);
+    assert.equal(agyCopyCheck.count, 3);
+    assert.match(agyCopyCheck.status, /weekly/i);
+
+    // 5. Settings -> AI Coach: verify Speed Test button exists and model select auto-saves immediately
     const aiSettingsCheck = await cdp.evaluate(`(() => {
       document.getElementById('open-settings-btn').click();
       document.querySelector('[data-set-tab="ai"]').click();
