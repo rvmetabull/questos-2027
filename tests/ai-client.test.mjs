@@ -83,18 +83,20 @@ test('P1-5 & Roadmap #4: sendCoachTurn omits temperature on gemini-helium, passe
       fallbackGroqKey: 'gsk_backup'
     });
 
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
     // Primary Gemini Helium call uses temperature: 0.3 and omits response_format so OpenAI-compat doesn't stall
     assert.equal(calls[0].body.temperature, 0.3);
     assert.equal('response_format' in calls[0].body, false);
+    // Second call auto-retries on fast gemini-3.5-flash-lite
+    assert.equal(calls[1].body.model, 'gemini-3.5-flash-lite');
     // Fallback Groq call sends response_format: json_object
-    assert.deepEqual(calls[1].body.response_format, { type: 'json_object' });
+    assert.deepEqual(calls[2].body.response_format, { type: 'json_object' });
     // History excludes err_99 and annotates accepted action
     assert.equal(calls[0].body.messages.some((m) => m.content.includes('transient')), false);
     assert.equal(calls[0].body.messages.some((m) => m.content.includes('[Actions accepted: Walk 30m]')), true);
 
     // Fallback Groq call succeeded and badged the reply
-    assert.equal(calls[1].url, AI_PRESETS.groq.url);
+    assert.equal(calls[2].url, AI_PRESETS.groq.url);
     assert.equal(reply.providerBadge, 'Groq fallback');
     assert.equal(reply.text, 'Tough love from Groq backup.');
   });

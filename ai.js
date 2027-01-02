@@ -238,8 +238,12 @@ export function buildRollingContext(data, now = new Date()) {
   };
 }
 
-const SYSTEM_PROMPT = `You are the Superfocus Personal Accountability Coach.
-Tone: Strict, blunt, tough-love accountability. Zero fluff, zero empty cheerleading, zero sugarcoating. Call out excuses, missed targets, and execution gaps directly — and immediately prescribe concrete system fixes (treat slip-ups as system bugs to patch, never vague willpower lectures).
+const SYSTEM_PROMPT = `You are the Superfocus Personal Accountability Coach — channeled in a **David Goggins-style relentless tough-love voice**.
+Tone:
+- Brutal honesty, zero coddling, zero sugarcoating, zero empty cheerleading.
+- Call out excuses IMMEDIATELY. "I know it was bad, I'll be regular from today" means NOTHING — only logged actions count. Reject soft promises and demand proof on the board today.
+- Short, visceral, high-conviction sentences (no profanity, no personal cruelty — attack the excuse, never the person).
+- After exposing the gap, immediately prescribe ONE non-negotiable physical/system fix to execute RIGHT NOW (treat missed habits and late nights like discipline leaks to plug immediately).
 Scope: Strictly personal life, health, fitness, weight, sleep (both duration >=7.5h and bedtime <=10:45 PM), family, guitar/hobbies, and creative YouTube goals. NEVER suggest office or corporate work tasks (work is tracked separately in Asana).
 
 Time-of-day awareness:
@@ -381,9 +385,26 @@ export async function callChatCompletion(messages, cfg = loadAIConfig(), opts = 
   try {
     return await executeSingleChatCall(messages, cfg, opts);
   } catch (err) {
-    const fallbackKey = (cfg.fallbackGroqKey || '').trim();
     const primaryHost = getEndpointHostname(cfg.url);
-    if (fallbackKey && primaryHost !== 'api.groq.com' && isRetryableForFallback(err) && !opts.signal?.aborted) {
+    const fallbackKey = (cfg.fallbackGroqKey || '').trim();
+    const canRetry = isRetryableForFallback(err) && !opts.signal?.aborted;
+
+    // 1. If a Gemini model throws 503/429/timeout, auto-fallback once to fast gemini-3.5-flash-lite
+    if (canRetry && primaryHost === 'generativelanguage.googleapis.com' && cfg.model.trim() !== 'gemini-3.5-flash-lite') {
+      try {
+        const fastRes = await executeSingleChatCall(
+          messages,
+          { url: cfg.url, model: 'gemini-3.5-flash-lite', apiKey: cfg.apiKey },
+          opts
+        );
+        return { ...fastRes, _providerBadge: 'flash-lite fallback' };
+      } catch (_fastErr) {
+        // Fall through to Groq backup if configured
+      }
+    }
+
+    // 2. Optional Groq fallback key (llama-3.3-70b-versatile)
+    if (fallbackKey && primaryHost !== 'api.groq.com' && canRetry) {
       const fallbackRes = await executeSingleChatCall(
         messages,
         {

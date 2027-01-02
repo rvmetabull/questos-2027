@@ -1211,7 +1211,9 @@ async function submitCoachMessage(userText) {
               ? 'Free-tier rate limit hit (429). Wait ~30s or paste an optional Groq Fallback Key in Settings → AI Coach.'
               : err.message === 'AI_TIMEOUT'
                 ? 'Coach request timed out (45s). Retry or add a Groq Fallback Key in Settings → AI Coach.'
-                : `Coach error: ${err.message}`;
+                : err.message.startsWith('AI_UPSTREAM_')
+                  ? 'Google Gemini is temporarily overloaded (503). Tap Send again in a moment, or switch to gemini-3.5-flash-lite / add a Groq key in Settings → AI Coach.'
+                  : `Coach error: ${err.message}`;
       coachLocal.messages.push({
         id: 'err_' + Date.now(),
         role: 'coach',
