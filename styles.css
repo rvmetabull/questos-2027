@@ -6,6 +6,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 /* ---------- 5 Palettes × Daylight (default: Teal) ---------- */
 :root,
 :root[data-palette="teal"] {
@@ -962,6 +966,7 @@ button, input, select, textarea {
   align-items: center;
   gap: 6px;
 }
+.composer-row[hidden] { display: none; }
 
 .mic-btn {
   width: 40px;
