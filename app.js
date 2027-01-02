@@ -2,7 +2,9 @@
 import { ICONS } from './icons.js';
 import {
   applyProposedAction,
+  computeCompassGeometry,
   computeMetrics,
+  computeQuarterWeeklyRollup,
   createDefaultData,
   dateKey,
   ensureDayLog,
@@ -267,18 +269,13 @@ async function syncWithGitHub({ pull = false, push = false, toastEl = null } = {
   }
 }
 
-// ---------- SVG Compass Trajectory Chart (W1..W12) ----------
-function renderCompassSVG(qp, metrics) {
-  // X range from W1 (x=28) to W12 (x=264)
-  const currX = Math.round(28 + ((qp.weekNum - 1) / 11) * 236);
-  // Map compassScore (0..100) to Y (top On track ~16, middle Adjust ~46, bottom Off track ~74)
-  const currY = Math.round(76 - (metrics.compassScore / 100) * 60);
-  const startY = 48;
-  const midX = Math.round((28 + currX) / 2);
-  const projY = Math.max(14, currY - 8);
+// ---------- SVG Compass Trajectory Chart (W1..W13 Real Historical Rollup) ----------
+function renderCompassSVG(qp, metrics, rollup = []) {
+  const geo = computeCompassGeometry(qp, metrics, rollup);
+  const { currPoint, points, historyPath, projectionPath, ticks, totalWeeks } = geo;
 
   return `
-    <svg viewBox="0 0 280 98" class="compass-svg" role="img" aria-label="Quarter Compass trajectory: Week ${qp.weekNum} of 12, score ${metrics.compassScore}%">
+    <svg viewBox="0 0 280 98" class="compass-svg" role="img" aria-label="Quarter Compass trajectory: Week ${qp.weekNum} of ${totalWeeks}, score ${metrics.compassScore}%">
       <rect x="0" y="6"  width="280" height="25" rx="5" fill="var(--ok)"   fill-opacity="0.10" />
       <rect x="0" y="34" width="280" height="25" rx="5" fill="var(--warn)" fill-opacity="0.10" />
       <rect x="0" y="62" width="280" height="22" rx="5" fill="var(--err)"  fill-opacity="0.08" />
@@ -287,18 +284,14 @@ function renderCompassSVG(qp, metrics) {
       <text x="6" y="47" font-size="10.5" fill="var(--warn)" font-weight="600">Adjust</text>
       <text x="6" y="75" font-size="10.5" fill="var(--err)"  font-weight="600">Off track</text>
 
-      <line x1="${currX}" y1="6" x2="${currX}" y2="84" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1.2" />
+      <line x1="${currPoint.x}" y1="6" x2="${currPoint.x}" y2="84" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1.2" />
 
-      <path d="M 28 ${startY} Q ${midX} ${Math.round((startY + currY) / 2)}, ${currX} ${currY}"
-        fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" />
-      <path d="M ${currX} ${currY} Q ${Math.round((currX + 264) / 2)} ${Math.round((currY + projY) / 2)}, 264 ${projY}"
-        fill="none" stroke="var(--accent)" stroke-width="2" stroke-dasharray="4 4" stroke-linecap="round" opacity="0.65" />
-      <circle cx="${currX}" cy="${currY}" r="4.2" fill="var(--accent)" />
+      <path d="${historyPath}" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" />
+      ${projectionPath ? `<path d="${projectionPath}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-dasharray="4 4" stroke-linecap="round" opacity="0.6" />` : ''}
+      ${points.slice(0, -1).map((p) => `<circle cx="${p.x}" cy="${p.y}" r="2.6" fill="var(--accent)" opacity="0.55" />`).join('')}
+      <circle cx="${currPoint.x}" cy="${currPoint.y}" r="4.2" fill="var(--accent)" />
 
-      <text x="22"  y="96" font-size="10.5" fill="var(--muted)">W1</text>
-      <text x="96"  y="96" font-size="10.5" fill="var(--muted)">W4</text>
-      <text x="176" y="96" font-size="10.5" fill="var(--muted)">W8</text>
-      <text x="248" y="96" font-size="10.5" fill="var(--muted)">W12</text>
+      ${ticks.map((t) => `<text x="${t.x}" y="96" text-anchor="middle" font-size="10" fill="var(--muted)">${esc(t.label)}</text>`).join('')}
     </svg>
   `;
 }
@@ -307,14 +300,17 @@ function renderCompassSVG(qp, metrics) {
 function renderGoals() {
   const qp = getQuarterProgress(data);
   const m = computeMetrics(data);
+  const rollup = computeQuarterWeeklyRollup(data);
   const overall = statusBadge(m.compassBand);
   const rec = getProactiveRecommendation(data, m);
   const showRec = rec && !ui.dismissedRecIds[rec.id];
   const cutoff = data.profile?.bedtimeCutoff || '22:45';
   const windDown = data.profile?.windDownTime || '22:15';
+  const sleepTargetHrs = m.sleepTargetHours || 7.5;
 
-  const goalCards = (data.goals || []).map((g) => {
-    const steps = Array.isArray(g.steps) ? g.steps : [];
+  const activeGoals = (data.goals || []).filter((g) => !g.deletedAt);
+  const goalCards = activeGoals.map((g) => {
+    const steps = Array.isArray(g.steps) ? g.steps.filter((s) => !s.deletedAt) : [];
     const openSteps = steps.filter((s) => !s.done);
     const doneSteps = steps.filter((s) => s.done);
     const showCompleted = Boolean(ui.expandedCompleted[g.id]);
@@ -323,32 +319,42 @@ function renderGoals() {
     let pct = 0;
     let barCls = '';
     let summaryHtml = '';
-    let computedStatus = g.status || 'green';
+    let computedStatus = 'green';
 
     if (g.metric?.type === 'health_weight_workouts' || g.id === 'health') {
       const wkPct = Math.min(100, Math.round((m.workoutsWeek / m.wkTarget) * 100));
       pct = Math.max(m.weightPct, wkPct);
       barCls = 'ok';
-      computedStatus = m.workoutsWeek >= Math.ceil(m.wkTarget / 2) ? 'green' : 'yellow';
-      summaryHtml = `<span><strong>${m.latestWeight.toFixed(1)} → ${m.targetWeight.toFixed(0)} kg</strong> · ${m.workoutsWeek}/${m.wkTarget} workouts</span>`;
+      computedStatus = Math.max(m.workoutsWeek, m.workouts7d) >= Math.ceil(m.wkTarget / 2) ? 'green' : 'yellow';
+      summaryHtml = `<span><strong>${m.latestWeight.toFixed(1)} → ${m.targetWeight.toFixed(1).replace(/\.0$/, '')} kg</strong> · ${m.workoutsWeek}/${m.wkTarget} workouts</span>`;
     } else if (g.metric?.type === 'sleep_consistency' || g.id === 'sleep') {
-      pct = m.sleepLogged ? m.sleepPct : (m.sleepHitsWeek * 20);
+      const hrsPct = m.avgSleepHours7d !== null ? Math.min(100, Math.round((m.avgSleepHours7d / sleepTargetHrs) * 100)) : null;
+      pct = m.sleepLogged ? (hrsPct !== null ? Math.round((m.sleepPct + hrsPct) / 2) : m.sleepPct) : (hrsPct ?? 0);
       const tgt = data.profile?.sleepTargetPct || 80;
-      computedStatus = m.sleepLogged === 0 ? 'yellow' : (m.sleepPct >= tgt ? 'green' : m.sleepPct >= 50 ? 'yellow' : 'red');
+      const hrsOk = m.avgSleepHours7d === null || m.avgSleepHours7d >= sleepTargetHrs - 0.3;
+      computedStatus = (m.sleepLogged === 0 && m.avgSleepHours7d === null)
+        ? 'yellow'
+        : (m.sleepPct >= tgt && hrsOk ? 'green' : m.sleepPct >= 50 ? 'yellow' : 'red');
       barCls = computedStatus === 'green' ? 'ok' : computedStatus === 'yellow' ? 'warn' : 'err';
-      summaryHtml = `<span class="muted">${m.sleepHitsWeek} of 5 nights on time · Wind-down ${esc(windDown)}</span>`;
+      const hrsPart = m.avgSleepHours7d !== null ? `<strong>${m.avgSleepHours7d.toFixed(1)}h avg</strong> (≥${sleepTargetHrs}h) · ` : '';
+      const bedPart = m.sleepLogged ? `${m.sleepHits}/${m.sleepLogged} nights ≤${esc(cutoff)}` : `Wind-down ${esc(windDown)}`;
+      summaryHtml = `<span class="muted">${hrsPart}${bedPart}</span>`;
     } else if (g.metric?.type === 'counter' || g.id === 'youtube') {
-      const target = g.metric?.target || 12;
-      const doneCount = doneSteps.length;
-      pct = Math.min(100, Math.round((doneCount / target) * 100));
-      summaryHtml = `<span class="muted">${doneCount} / ${target} ${esc(g.metric?.unit || 'milestones')}</span>`;
+      const target = Math.max(1, Number(g.metric?.target) || 12);
+      const currCount = Math.max(0, Number(g.metric?.current) || 0);
+      pct = Math.min(100, Math.round((currCount / target) * 100));
+      const expectedByNow = Math.floor((qp.dayNum / qp.totalDays) * target);
+      computedStatus = currCount >= Math.max(0, expectedByNow - 1) ? 'green' : currCount >= Math.max(0, expectedByNow - 3) ? 'yellow' : 'red';
+      summaryHtml = `<span class="muted"><strong>${currCount} / ${target}</strong> ${esc(g.metric?.unit || 'episodes')}</span>`;
     } else {
       pct = steps.length ? Math.round((doneSteps.length / steps.length) * 100) : 0;
       barCls = 'ok';
+      computedStatus = steps.length > 0 && doneSteps.length === 0 && qp.dayNum > 45 ? 'yellow' : 'green';
       summaryHtml = `<span class="muted">${doneSteps.length} / ${steps.length || 0} steps completed</span>`;
     }
 
-    const st = statusBadge(g.status || computedStatus);
+    const effectiveStatus = g.manualStatus ? (g.status || computedStatus) : computedStatus;
+    const st = statusBadge(effectiveStatus);
 
     return `
       <section class="card">
@@ -416,37 +422,37 @@ function renderGoals() {
       <div class="row-between">
         <div>
           <h2>${esc(data.profile?.quarter || '2027-Q1')} Compass</h2>
-          <p class="text-xs muted tabular">Day ${qp.dayNum} of ${qp.totalDays} · ${qp.daysLeft} days left</p>
+          <p class="text-xs muted tabular">${qp.startsInDays > 0 ? `Starts in ${qp.startsInDays}d` : `Day ${qp.dayNum} of ${qp.totalDays} · ${qp.daysLeft} days left`}</p>
         </div>
         <span class="pill ${overall.cls}"><span class="dot" style="background:${overall.dot};"></span>${overall.label}</span>
       </div>
 
-      ${renderCompassSVG(qp, m)}
+      ${renderCompassSVG(qp, m, rollup)}
 
       <div class="tile-grid-2">
         <div class="kpi-tile">
           <div class="kpi-tile-label">Weight</div>
           <div class="kpi-tile-val">${m.latestWeight.toFixed(1)} kg</div>
           <div class="bar-track"><div class="bar-fill" style="width:${Math.max(5, m.weightPct)}%;"></div></div>
-          <div class="kpi-tile-sub">Goal: ${m.targetWeight.toFixed(0)} kg</div>
+          <div class="kpi-tile-sub">Goal: ${m.targetWeight.toFixed(1).replace(/\.0$/, '')} kg</div>
         </div>
         <div class="kpi-tile">
           <div class="kpi-tile-label">Workouts</div>
           <div class="kpi-tile-val">${m.workoutsWeek} / ${m.wkTarget}</div>
           <div class="bar-track"><div class="bar-fill ok" style="width:${Math.max(5, Math.min(100, Math.round((m.workoutsWeek / m.wkTarget) * 100)))}%;"></div></div>
-          <div class="kpi-tile-sub">This week</div>
+          <div class="kpi-tile-sub">7d rolling: ${m.workouts7d}/${m.wkTarget}</div>
         </div>
         <div class="kpi-tile">
-          <div class="kpi-tile-label">Sleep ≤${esc(cutoff)}</div>
-          <div class="kpi-tile-val">${m.sleepHitsWeek} / 5</div>
-          <div class="bar-track"><div class="bar-fill ${m.sleepHitsWeek >= 4 ? 'ok' : 'warn'}" style="width:${Math.max(5, Math.min(100, m.sleepHitsWeek * 20))}%;"></div></div>
-          <div class="kpi-tile-sub">Target: ${data.profile?.sleepTargetPct || 80}%</div>
+          <div class="kpi-tile-label">Sleep (7d)</div>
+          <div class="kpi-tile-val">${m.avgSleepHours7d !== null ? `${m.avgSleepHours7d.toFixed(1)}h` : (m.sleepLogged ? `${m.sleepPct}%` : '—')}</div>
+          <div class="bar-track"><div class="bar-fill ${m.sleepPct >= (data.profile?.sleepTargetPct || 80) ? 'ok' : 'warn'}" style="width:${Math.max(5, m.sleepLogged ? m.sleepPct : (m.avgSleepHours7d ? Math.min(100, Math.round((m.avgSleepHours7d / sleepTargetHrs) * 100)) : 5))}%;"></div></div>
+          <div class="kpi-tile-sub">${m.sleepLogged ? `${m.sleepHits}/${m.sleepLogged} ≤${esc(cutoff)}` : `Goal ≥${sleepTargetHrs}h · ≤${esc(cutoff)}`}</div>
         </div>
         <div class="kpi-tile">
           <div class="kpi-tile-label">YouTube</div>
           <div class="kpi-tile-val">${m.ytCompleted} / ${m.ytTarget}</div>
           <div class="bar-track"><div class="bar-fill" style="width:${Math.max(5, Math.min(100, Math.round((m.ytCompleted / m.ytTarget) * 100)))}%;"></div></div>
-          <div class="kpi-tile-sub">Episodes Q1</div>
+          <div class="kpi-tile-sub">Episodes ${esc((data.profile?.quarter || '2027-Q1').split('-')[1] || 'Q1')}</div>
         </div>
       </div>
     </section>

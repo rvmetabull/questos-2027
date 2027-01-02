@@ -719,6 +719,67 @@ export function computeQuarterWeeklyRollup(data, now = new Date()) {
   });
 }
 
+// Piecewise Y coordinate mapping matching exact SVG band rects:
+// On track (65..100) -> y 9..31 | Adjust (40..64) -> y 34..59 | Off track (0..39) -> y 62..82
+export function scoreToCompassY(score) {
+  const s = Math.max(0, Math.min(100, Number(score) || 0));
+  let y;
+  if (s >= 65) {
+    y = 31 - ((s - 65) / 35) * 22;
+  } else if (s >= 40) {
+    y = 59 - ((s - 40) / 25) * 25;
+  } else {
+    y = 82 - (s / 40) * 20;
+  }
+  return Math.round(y * 10) / 10;
+}
+
+// Pure Compass geometry builder (x = 62..268 clears left zone labels completely; W1..W13 real rollup points)
+export function computeCompassGeometry(qp, metrics, rollup = []) {
+  const xMin = 62;
+  const xMax = 268;
+  const totalWeeks = Math.max(4, Number(qp?.totalWeeks) || 13);
+  const currWeek = Math.max(1, Math.min(totalWeeks, Number(qp?.weekNum) || 1));
+  const weekToX = (w) => Math.round((xMin + ((w - 1) / (totalWeeks - 1)) * (xMax - xMin)) * 10) / 10;
+
+  const byWeek = new Map((rollup || []).map((r) => [r.weekNum, r]));
+  const points = [];
+  for (let w = 1; w < currWeek; w++) {
+    const r = byWeek.get(w);
+    if (r && typeof r.weekScore === 'number') {
+      points.push({ weekNum: w, score: r.weekScore, x: weekToX(w), y: scoreToCompassY(r.weekScore) });
+    }
+  }
+  const currScore = Math.max(0, Math.min(100, Number(metrics?.compassScore) || 0));
+  const currPoint = { weekNum: currWeek, score: currScore, x: weekToX(currWeek), y: scoreToCompassY(currScore) };
+  points.push(currPoint);
+
+  let historyPath = '';
+  if (points.length === 1) {
+    // Single-week anchor segment (6px subtle lead-in still >= xMin - 4 = 58, clearing left labels)
+    historyPath = `M ${Math.max(58, currPoint.x - 6)} ${currPoint.y} L ${currPoint.x} ${currPoint.y}`;
+  } else {
+    historyPath = `M ${points[0].x} ${points[0].y}`;
+    for (let i = 1; i < points.length; i++) {
+      const prev = points[i - 1];
+      const pt = points[i];
+      const midX = Math.round(((prev.x + pt.x) / 2) * 10) / 10;
+      historyPath += ` C ${midX} ${prev.y}, ${midX} ${pt.y}, ${pt.x} ${pt.y}`;
+    }
+  }
+
+  const projScore = Math.min(100, Math.max(currScore + 6, 72));
+  const projY = scoreToCompassY(projScore);
+  const projectionPath = currWeek < totalWeeks
+    ? `M ${currPoint.x} ${currPoint.y} Q ${Math.round(((currPoint.x + xMax) / 2) * 10) / 10} ${Math.round(((currPoint.y + projY) / 2) * 10) / 10}, ${xMax} ${projY}`
+    : '';
+
+  const tickWeeks = [1, 5, 9, totalWeeks];
+  const ticks = tickWeeks.map((w) => ({ label: `W${w}`, weekNum: w, x: weekToX(w) }));
+
+  return { xMin, xMax, totalWeeks, currWeek, currPoint, points, historyPath, projectionPath, ticks };
+}
+
 export function getProactiveRecommendation(data, metrics = computeMetrics(data)) {
   const cutoff = data?.profile?.bedtimeCutoff || '22:45';
   const windDown = data?.profile?.windDownTime || '22:15';
@@ -882,7 +943,8 @@ export function applyProposedAction(data, action, nowIso = new Date().toISOStrin
       }
     }
   } else if (action.type === 'adjust_goal_counter' && action.goalId) {
-    const goal = (data.goals || []).find((g) => !g.deletedAt && g.id === action.goalId);
+    const activeGoals = (data.goals || []).filter((g) => !g.deletedAt);
+    const goal = activeGoals.find((g) => g.id === action.goalId || g.title.toLowerCase().includes(String(action.goalId).toLowerCase()));
     if (goal && goal.metric?.type === 'counter') {
       const curr = Math.round(coerceFiniteNumber(goal.metric.current, 0, 500, 0));
       const next = typeof action.value === 'number'
@@ -894,7 +956,7 @@ export function applyProposedAction(data, action, nowIso = new Date().toISOStrin
   } else if ((action.type === 'update_goal' || action.type === 'update_quest') && action.patch && typeof action.patch === 'object') {
     if (!Array.isArray(data.goals)) data.goals = [];
     const gid = action.goalId || action.questId;
-    const g = data.goals.find((x) => !x.deletedAt && x.id === gid);
+    const g = data.goals.find((x) => !x.deletedAt && (x.id === gid || (gid && x.title.toLowerCase().includes(String(gid).toLowerCase()))));
     const p = action.patch;
     if (g) {
       if (typeof p.title === 'string' && p.title.trim()) g.title = p.title.trim();
@@ -971,7 +1033,8 @@ export function applyProposedAction(data, action, nowIso = new Date().toISOStrin
   } else if (action.type === 'save_review' && action.cadence && typeof action.summary === 'string' && action.summary.trim()) {
     if (!data.reviews) data.reviews = { weekly: {}, monthly: {}, quarterly: {} };
     const cad = ['weekly', 'monthly', 'quarterly'].includes(action.cadence) ? action.cadence : 'weekly';
-    const nowDt = new Date();
+    const parsedNow = new Date(now);
+    const nowDt = Number.isNaN(parsedNow.getTime()) ? new Date() : parsedNow;
     // If run on Monday (weekly) or 1st–2nd of month (monthly) without explicit periodKey, key to the just-completed period
     let defaultKey = data.profile?.quarter || '2027-Q1';
     if (cad === 'weekly') {
