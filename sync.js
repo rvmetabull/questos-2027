@@ -1,10 +1,11 @@
-// Superfocus (internal: QuestOS 2027) — GitHub Contents API Sync (Optimistic Local-First + 409 Auto-Merge) + Export
+// Superfocus (internal: QuestOS 2027) — Per-Entity GitHub Contents API Sync + Pre-PUT Data-Loss Guard + Export
+import { isBedtimeOnTime, isUninitializedTemplate, isValidDateKey } from './store.js';
 
 const GH_CFG_KEY = 'questos_gh_config_v1';
 
 export function loadGitHubConfig() {
   try {
-    const raw = localStorage.getItem(GH_CFG_KEY);
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(GH_CFG_KEY) : null;
     return raw ? JSON.parse(raw) : { owner: '', repo: 'questos-2027-data', path: 'data.json', branch: 'main', token: '' };
   } catch {
     return { owner: '', repo: 'questos-2027-data', path: 'data.json', branch: 'main', token: '' };
@@ -12,14 +13,14 @@ export function loadGitHubConfig() {
 }
 
 export function saveGitHubConfig(cfg) {
-  localStorage.setItem(GH_CFG_KEY, JSON.stringify(cfg));
+  if (typeof localStorage !== 'undefined') localStorage.setItem(GH_CFG_KEY, JSON.stringify(cfg));
 }
 
 export function isGitHubConfigured(cfg = loadGitHubConfig()) {
   return Boolean(cfg && cfg.owner?.trim() && cfg.repo?.trim() && cfg.token?.trim());
 }
 
-// UTF-8 safe Base64 helpers (handles →, ≥, ≤, – cleanly)
+// UTF-8 safe Base64 helpers
 function toBase64Utf8(str) {
   const bytes = new TextEncoder().encode(str);
   let bin = '';
@@ -58,63 +59,276 @@ export async function pullFromGitHub(cfg = loadGitHubConfig()) {
   if (res.status === 404) return { data: null, sha: null };
   if (!res.ok) throw new Error(`GH_GET_${res.status}`);
   const payload = await res.json();
+  if (!payload.content && payload.download_url) {
+    // Fallback if data.json ever exceeds 1 MB inline Base64 response
+    const rawRes = await fetch(apiUrl(cfg) + `?ref=${encodeURIComponent(cfg.branch || 'main')}`, {
+      headers: { ...ghHeaders(cfg.token), Accept: 'application/vnd.github.raw+json' },
+      cache: 'no-store'
+    });
+    if (!rawRes.ok) throw new Error(`GH_RAW_${rawRes.status}`);
+    return { data: await rawRes.json(), sha: payload.sha };
+  }
   const decoded = fromBase64Utf8(payload.content || '');
   return { data: JSON.parse(decoded), sha: payload.sha };
 }
 
-// Deterministic merge by date / goal / review preserving Fitbit telemetry from whichever side synced latest
-export function mergeData(local, remote) {
-  if (!remote) return local;
-  if (!local) return remote;
+const HEALTH_KEYS = ['sleepBedtime', 'sleepWakeTime', 'sleepHours', 'bedOnTime', 'steps', 'restingHr', 'workoutMins', 'workoutTypes', 'healthSyncedAt'];
+const MANUAL_KEYS = ['adventure', 'focusDone', 'sunlight', 'meditation', 'sonTime', 'guitar', 'audioChores', 'workoutDismissed', 'bedOnTimeManual', 'sleepHoursManual', 'sleepExcuse'];
 
-  const localNewer = (local.updatedAt || '') >= (remote.updatedAt || '');
-  const base = structuredClone(localNewer ? local : remote);
-  const other = localNewer ? remote : local;
-
-  const HEALTH_KEYS = ['sleepBedtime', 'sleepWakeTime', 'sleepHours', 'steps', 'restingHr', 'workoutMins', 'workoutTypes', 'weightKg', 'healthSyncedAt'];
-  const mergedLogs = { ...(other.dailyLogs || {}), ...(base.dailyLogs || {}) };
-  for (const date of Object.keys(other.dailyLogs || {})) {
-    const a = base.dailyLogs?.[date];
-    const b = other.dailyLogs[date];
-    if (!a) {
-      mergedLogs[date] = structuredClone(b);
-    } else {
-      const winner = structuredClone((b.updatedAt || '') > (a.updatedAt || '') ? b : a);
-      const loser = (b.updatedAt || '') > (a.updatedAt || '') ? a : b;
-      if ((loser.healthSyncedAt || '') > (winner.healthSyncedAt || '')) {
-        for (const hk of HEALTH_KEYS) {
-          if (loser[hk] !== undefined && loser[hk] !== null) winner[hk] = loser[hk];
-        }
-        if (loser.workoutTypes) winner.workout = loser.workoutTypes;
-      }
-      mergedLogs[date] = winner;
-    }
-  }
-  base.dailyLogs = mergedLogs;
-
-  // Preserve newer goals/habitDefs/coachMemory if remote only had v1 from Apps Script bridge
-  if (!Array.isArray(base.goals) && Array.isArray(other.goals)) {
-    base.goals = structuredClone(other.goals);
-  }
-  if (!Array.isArray(base.habitDefs) && Array.isArray(other.habitDefs)) {
-    base.habitDefs = structuredClone(other.habitDefs);
-  }
-  if ((!Array.isArray(base.coachMemory) || !base.coachMemory.length) && Array.isArray(other.coachMemory) && other.coachMemory.length) {
-    base.coachMemory = structuredClone(other.coachMemory);
-  }
-
-  // Merge reviews across weekly / monthly / quarterly
-  base.reviews = base.reviews || { weekly: {}, monthly: {}, quarterly: {} };
-  for (const cad of ['weekly', 'monthly', 'quarterly']) {
-    base.reviews[cad] = { ...(other.reviews?.[cad] || {}), ...(base.reviews[cad] || {}) };
-  }
-
-  base.updatedAt = new Date().toISOString();
-  return base;
+// Extract genuine manual-edit timestamp (ignores Apps Script bumps where updatedAt === healthSyncedAt)
+function getManualTs(log) {
+  if (!log) return '';
+  if (log.manualUpdatedAt) return log.manualUpdatedAt;
+  if (log.updatedAt && log.updatedAt !== log.healthSyncedAt) return log.updatedAt;
+  return '';
 }
 
-export async function pushToGitHub(data, knownSha, cfg = loadGitHubConfig()) {
+function getDocUserTs(doc, specificKey) {
+  if (!doc) return '';
+  if (specificKey && doc[specificKey]) return doc[specificKey];
+  if (doc.updatedAt && doc.updatedAt !== doc.lastHealthSyncAt) return doc.updatedAt;
+  return '';
+}
+
+function mergeStepsById(stepsA = [], stepsB = []) {
+  const map = new Map();
+  for (const s of [...stepsA, ...stepsB]) {
+    if (!s || !s.id) continue;
+    const prev = map.get(s.id);
+    if (!prev || (s.updatedAt || s.completedAt || '') >= (prev.updatedAt || prev.completedAt || '')) {
+      map.set(s.id, structuredClone(s));
+    }
+  }
+  return Array.from(map.values());
+}
+
+function mergeGoalsById(goalsA = [], goalsB = []) {
+  const map = new Map();
+  const order = [];
+  for (const g of [...goalsA, ...goalsB]) {
+    if (!g || !g.id) continue;
+    if (!map.has(g.id)) {
+      order.push(g.id);
+      map.set(g.id, structuredClone(g));
+    } else {
+      const prev = map.get(g.id);
+      const gNewer = (g.updatedAt || '') >= (prev.updatedAt || '');
+      const win = structuredClone(gNewer ? g : prev);
+      const lose = gNewer ? prev : g;
+      win.steps = mergeStepsById(lose.steps, win.steps);
+      map.set(g.id, win);
+    }
+  }
+  return order.map((id) => map.get(id));
+}
+
+function mergeHabitsById(habA = [], habB = []) {
+  const map = new Map();
+  const order = [];
+  for (const h of [...habA, ...habB]) {
+    if (!h || !h.id) continue;
+    if (!map.has(h.id)) {
+      order.push(h.id);
+      map.set(h.id, structuredClone(h));
+    } else {
+      const prev = map.get(h.id);
+      if ((h.updatedAt || '') >= (prev.updatedAt || '')) {
+        map.set(h.id, structuredClone(h));
+      }
+    }
+  }
+  return order.map((id) => map.get(id));
+}
+
+function mergeCoachThreads(threadA = [], threadB = []) {
+  const map = new Map();
+  for (const m of [...threadA, ...threadB]) {
+    if (!m || !m.id || m.id.startsWith('err_')) continue;
+    const prev = map.get(m.id);
+    if (!prev) {
+      map.set(m.id, structuredClone(m));
+    } else {
+      // Prefer resolved ('accepted'/'rejected') over 'pending', or newer updatedAt
+      const preferM = (m.status !== 'pending' && prev.status === 'pending') || ((m.updatedAt || '') >= (prev.updatedAt || ''));
+      if (preferM) map.set(m.id, structuredClone(m));
+    }
+  }
+  return Array.from(map.values())
+    .sort((a, b) => (a.createdAt || a.id || '').localeCompare(b.createdAt || b.id || ''))
+    .slice(-16);
+}
+
+function mergeSingleDayLog(a, b, cutoff = '22:45') {
+  if (!a) return structuredClone(b);
+  if (!b) return structuredClone(a);
+
+  const aManualTs = getManualTs(a);
+  const bManualTs = getManualTs(b);
+  const manualWin = bManualTs > aManualTs ? b : a;
+  const manualLose = manualWin === b ? a : b;
+
+  const out = structuredClone(manualWin);
+
+  // Merge customHabits union with manualWin precedence
+  out.customHabits = { ...(manualLose.customHabits || {}), ...(manualWin.customHabits || {}) };
+  for (const mk of MANUAL_KEYS) {
+    if (manualWin[mk] !== undefined) out[mk] = structuredClone(manualWin[mk]);
+  }
+
+  // Merge HEALTH_KEYS independently by healthSyncedAt
+  const aHealthTs = a.healthSyncedAt || '';
+  const bHealthTs = b.healthSyncedAt || '';
+  const healthWin = bHealthTs > aHealthTs ? b : (aHealthTs > bHealthTs ? a : manualWin);
+  const healthLose = healthWin === b ? a : b;
+
+  for (const hk of HEALTH_KEYS) {
+    if (healthWin[hk] !== undefined && healthWin[hk] !== null) {
+      out[hk] = healthWin[hk];
+    } else if (healthLose[hk] !== undefined && healthLose[hk] !== null) {
+      out[hk] = healthLose[hk];
+    }
+  }
+
+  // Respect manual sleep override if newer than healthSyncedAt; otherwise keep/re-derive bedOnTime from synced sleepBedtime
+  const winSleepManual = out.sleepHoursManual || '';
+  const winHealthTs = out.healthSyncedAt || '';
+  if (winSleepManual && winSleepManual > winHealthTs) {
+    if (manualWin.sleepHours != null) out.sleepHours = manualWin.sleepHours;
+    if (manualWin.sleepBedtime) out.sleepBedtime = manualWin.sleepBedtime;
+  }
+  if (out.bedOnTimeManual && manualWin.bedOnTime !== undefined) {
+    out.bedOnTime = Boolean(manualWin.bedOnTime);
+  } else if (out.sleepBedtime) {
+    const derived = isBedtimeOnTime(out.sleepBedtime, cutoff);
+    if (derived !== null) out.bedOnTime = derived;
+  }
+
+  // Merge weightKg by newest weightUpdatedAt vs healthSyncedAt
+  const aWtTs = a.weightUpdatedAt || (a.weightKg != null ? (a.healthSyncedAt || aManualTs) : '');
+  const bWtTs = b.weightUpdatedAt || (b.weightKg != null ? (b.healthSyncedAt || bManualTs) : '');
+  if (a.weightKg != null && b.weightKg != null) {
+    out.weightKg = bWtTs > aWtTs ? b.weightKg : a.weightKg;
+  } else {
+    out.weightKg = a.weightKg ?? b.weightKg ?? null;
+  }
+  if (a.weightUpdatedAt || b.weightUpdatedAt) {
+    out.weightUpdatedAt = (b.weightUpdatedAt || '') > (a.weightUpdatedAt || '') ? b.weightUpdatedAt : a.weightUpdatedAt;
+  }
+
+  // Resolve workout display label
+  if (out.workoutDismissed) {
+    out.workout = 'None';
+  } else if ((!out.workout || out.workout === 'None') && (out.workoutTypes || Number(out.workoutMins) >= 15)) {
+    out.workout = String(out.workoutTypes || 'Workout').trim();
+  }
+
+  out.manualUpdatedAt = aManualTs >= bManualTs ? aManualTs : bManualTs;
+  out.updatedAt = [a.updatedAt || '', b.updatedAt || '', out.manualUpdatedAt, out.healthSyncedAt || ''].sort().pop() || '';
+  return out;
+}
+
+// Per-entity conflict-free merge (safe across Phone + Laptop + 15-min Apps Script + Fresh Device Connect)
+export function mergeData(local, remote) {
+  if (!remote) return structuredClone(local);
+  if (!local) return structuredClone(remote);
+
+  // Guard P0-1: an uninitialized blank device NEVER overwrites an initialized document
+  const localFresh = isUninitializedTemplate(local);
+  const remoteFresh = isUninitializedTemplate(remote);
+  if (localFresh && !remoteFresh) return structuredClone(remote);
+  if (remoteFresh && !localFresh) return structuredClone(local);
+
+  const localProfileTs = getDocUserTs(local, 'profileUpdatedAt');
+  const remoteProfileTs = getDocUserTs(remote, 'profileUpdatedAt');
+  const profileWin = localProfileTs >= remoteProfileTs ? local : remote;
+  const profileLose = profileWin === local ? remote : local;
+
+  const out = structuredClone(profileWin);
+  out.profile = { ...(profileLose.profile || {}), ...(profileWin.profile || {}) };
+  out.profileUpdatedAt = localProfileTs >= remoteProfileTs ? localProfileTs : remoteProfileTs;
+
+  const cutoff = out.profile?.bedtimeCutoff || '22:45';
+
+  // 1. Merge dailyLogs per valid YYYY-MM-DD key with field-ownership partitioning
+  const allDates = new Set([
+    ...Object.keys(remote.dailyLogs || {}).filter(isValidDateKey),
+    ...Object.keys(local.dailyLogs || {}).filter(isValidDateKey)
+  ]);
+  const mergedLogs = {};
+  for (const dk of Array.from(allDates).sort()) {
+    mergedLogs[dk] = mergeSingleDayLog(remote.dailyLogs?.[dk], local.dailyLogs?.[dk], cutoff);
+  }
+  out.dailyLogs = mergedLogs;
+
+  // 2. Merge goals & nested steps per ID (preserving tombstones & disjoint edits)
+  out.goals = mergeGoalsById(remote.goals || [], local.goals || []);
+
+  // 3. Merge habitDefs per ID
+  out.habitDefs = mergeHabitsById(remote.habitDefs || [], local.habitDefs || []);
+
+  // 4. Merge coachMemory by coachMemoryUpdatedAt
+  const localMemTs = getDocUserTs(local, 'coachMemoryUpdatedAt');
+  const remoteMemTs = getDocUserTs(remote, 'coachMemoryUpdatedAt');
+  if (localMemTs || remoteMemTs) {
+    out.coachMemory = structuredClone(localMemTs >= remoteMemTs ? (local.coachMemory || []) : (remote.coachMemory || []));
+    out.coachMemoryUpdatedAt = localMemTs >= remoteMemTs ? localMemTs : remoteMemTs;
+  } else {
+    out.coachMemory = Array.from(new Set([...(remote.coachMemory || []), ...(local.coachMemory || [])])).slice(-8);
+  }
+
+  // 5. Merge active Coach chat thread across devices
+  out.coachThread = mergeCoachThreads(remote.coachThread || [], local.coachThread || []);
+
+  // 6. Merge reviews per cadence & period key using savedAt
+  out.reviews = { weekly: {}, monthly: {}, quarterly: {} };
+  for (const cad of ['weekly', 'monthly', 'quarterly']) {
+    const keys = new Set([
+      ...Object.keys(remote.reviews?.[cad] || {}),
+      ...Object.keys(local.reviews?.[cad] || {})
+    ]);
+    for (const k of keys) {
+      const ra = remote.reviews?.[cad]?.[k];
+      const la = local.reviews?.[cad]?.[k];
+      if (!ra) out.reviews[cad][k] = structuredClone(la);
+      else if (!la) out.reviews[cad][k] = structuredClone(ra);
+      else out.reviews[cad][k] = structuredClone((la.savedAt || la.updatedAt || '') >= (ra.savedAt || ra.updatedAt || '') ? la : ra);
+    }
+  }
+
+  // 7. Merge archivedQuarters by quarter key
+  const archMap = new Map();
+  for (const aq of [...(remote.archivedQuarters || []), ...(local.archivedQuarters || [])]) {
+    if (!aq || !aq.quarter) continue;
+    const prev = archMap.get(aq.quarter);
+    if (!prev || (aq.archivedAt || '') >= (prev.archivedAt || '')) {
+      archMap.set(aq.quarter, structuredClone(aq));
+    }
+  }
+  out.archivedQuarters = Array.from(archMap.values()).sort((a, b) => (b.archivedAt || '').localeCompare(a.archivedAt || ''));
+
+  // Preserve newest lastHealthSyncAt heartbeat
+  const lhs = [local.lastHealthSyncAt || '', remote.lastHealthSyncAt || ''].sort().pop();
+  if (lhs) out.lastHealthSyncAt = lhs;
+
+  out.updatedAt = new Date().toISOString();
+  return out;
+}
+
+// Hard safety invariant: refuse automatic overwrite if any historical valid YYYY-MM-DD log key would be lost
+export function assertNoHistoricalLogLoss(candidateData, remoteData) {
+  if (!remoteData?.dailyLogs) return;
+  const remoteDates = Object.keys(remoteData.dailyLogs).filter(isValidDateKey);
+  const candidateSet = new Set(Object.keys(candidateData?.dailyLogs || {}).filter(isValidDateKey));
+  for (const dk of remoteDates) {
+    if (!candidateSet.has(dk)) {
+      throw new Error(`DATA_LOSS_GUARD: candidate payload missing historical log ${dk}`);
+    }
+  }
+}
+
+export async function pushToGitHub(data, knownSha, cfg = loadGitHubConfig(), knownRemoteData = null) {
   if (!isGitHubConfigured(cfg)) throw new Error('NOT_CONFIGURED');
+  if (knownRemoteData) assertNoHistoricalLogLoss(data, knownRemoteData);
 
   async function doPut(payloadData, sha) {
     const body = {
@@ -140,6 +354,7 @@ export async function pushToGitHub(data, knownSha, cfg = loadGitHubConfig()) {
 
   const remote = await pullFromGitHub(cfg);
   const merged = mergeData(data, remote.data);
+  assertNoHistoricalLogLoss(merged, remote.data);
   attempt = await doPut(merged, remote.sha);
   if (attempt.conflict) throw new Error('SYNC_CONFLICT_RETRY_FAILED');
   return { sha: attempt.sha, data: attempt.data, merged: true };
@@ -158,7 +373,7 @@ export function buildDailyLogsCSV(data) {
     'SonTime', 'Guitar15m', 'WeightKg', 'Steps', 'RestingHR'
   ];
   const rows = [cols.join(',')];
-  const dates = Object.keys(data.dailyLogs || {}).sort();
+  const dates = Object.keys(data?.dailyLogs || {}).filter(isValidDateKey).sort();
   for (const d of dates) {
     const l = data.dailyLogs[d];
     rows.push([
